@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Yummy Buffer</title>
+  <style>
+    :root { color-scheme: dark; font: 14px/1.4 system-ui, sans-serif; }
+    body { margin: 0; width: 290px; background: #171a22; color: #edf0f7; }
+    main { padding: 18px; }
+    h1 { margin: 0 0 4px; font-size: 18px; }
+    .target { margin: 0 0 17px; color: #b0bbd2; }
+    label { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 12px 0; cursor: pointer; }
+    input { width: 18px; height: 18px; margin: 0; accent-color: #ed739c; cursor: pointer; }
+    p { color: #a4afc5; font-size: 12px; margin: 15px 0 0; }
+    #status { min-height: 17px; color: #a9edbc; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Yummy Buffer</h1>
+    <div class="target">Цель буфера вперёд — 10 минут</div>
+    <label for="showCounter">Счётчик в углу <input id="showCounter" type="checkbox" checked></label>
+    <label for="showTimeline">Загруженные участки на шкале <input id="showTimeline" type="checkbox" checked></label>
+    <label for="recoverVideo">Восстановление картинки <input id="recoverVideo" type="checkbox" checked></label>
+    <p>Назад сохраняется уже просмотренное видео. При скрытых индикаторах подгрузка продолжается.</p>
+    <p id="status" role="status" aria-live="polite"></p>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

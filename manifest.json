@@ -1,0 +1,53 @@
+{
+  "manifest_version": 3,
+  "name": "Yummy Buffer",
+  "version": "1.6.8",
+  "options_ui": {
+    "page": "popup.html",
+    "open_in_tab": false
+  },
+  "permissions": ["storage"],
+  "action": {
+    "default_title": "Yummy Buffer — настройки",
+    "default_popup": "popup.html"
+  },
+  "description": "Увеличенный буфер Kodik и показ фактического запаса видео на old.yummyani.me",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://old.yummyani.me/*",
+        "https://kodik.info/*",
+        "https://*.kodik.info/*",
+        "https://kodikplayer.com/*",
+        "https://*.kodikplayer.com/*",
+        "https://kodik.biz/*",
+        "https://*.kodik.biz/*"
+      ],
+      "js": [
+        "fragment-cache.js",
+        "main-world.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://old.yummyani.me/*",
+        "https://kodik.info/*",
+        "https://*.kodik.info/*",
+        "https://kodikplayer.com/*",
+        "https://*.kodikplayer.com/*",
+        "https://kodik.biz/*",
+        "https://*.kodik.biz/*"
+      ],
+      "js": [
+        "buffer-ranges.js",
+        "frame-watchdog.js",
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}
