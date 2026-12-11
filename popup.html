@@ -5,26 +5,84 @@
   <title>Yummy Buffer</title>
   <style>
     :root { color-scheme: dark; font: 14px/1.4 system-ui, sans-serif; }
-    body { margin: 0; width: 290px; background: #171a22; color: #edf0f7; }
+    body { margin: 0; width: 326px; background: #171a22; color: #edf0f7; }
     main { padding: 18px; }
     h1 { margin: 0 0 4px; font-size: 18px; }
     .target { margin: 0 0 17px; color: #b0bbd2; }
     label { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 12px 0; cursor: pointer; }
-    input { width: 18px; height: 18px; margin: 0; accent-color: #ed739c; cursor: pointer; }
+    input[type=checkbox] { width: 18px; height: 18px; margin: 0; accent-color: #ed739c; cursor: pointer; }
     p { color: #a4afc5; font-size: 12px; margin: 15px 0 0; }
     #status { min-height: 17px; color: #a9edbc; margin-top: 8px; }
+    details { border-top: 1px solid #404755; padding-top: 8px; margin-top: 10px; }
+    summary {
+      padding: 8px 10px; border-radius: 6px; background: #252c3a;
+      color: #f6f8ff; font-weight: 650; cursor: pointer;
+    }
+    summary:hover { background: #36425a; }
+    button, form input {
+      box-sizing: border-box; min-height: 40px; margin-top: 8px; border: 1px solid #6e7d97;
+      border-radius: 6px; padding: 8px 12px; font: inherit; color: #f6f8ff; background: #252c3a;
+    }
+    button { font-weight: 650; cursor: pointer; }
+    button:not(:disabled):hover { background: #36425a; }
+    #copyAnime, #animeSync button { width: 100%; }
+    #animeSync button[type=submit] { background: #ff8185; border-color: #ff8185; color: #21171b; }
+    #animeSync button[type=submit]:hover { background: #ffa0a3; border-color: #ffa0a3; }
+    button:disabled { color: #b9c4d9; background: #232836; border-color: #505a71; cursor: default; }
+    :is(button, summary, input, a):focus-visible { outline: 2px solid #ff9b9e; outline-offset: 2px; }
+    form label { display: block; padding: 4px 0; }
+    form input { width: 100%; background: #1b202b; }
+    form input::placeholder { color: #aeb9ce; }
+    ul { padding-left: 20px; max-height: 150px; overflow-y: auto; }
+    a { color: #b9ccff; }
+    .library-link {
+      display: block; margin-top: 10px; padding: 8px 10px; border-radius: 6px;
+      background: #252c3a; color: #f6f8ff; font-weight: 650; text-decoration: none;
+    }
+    .library-link:hover { background: #36425a; }
   </style>
 </head>
 <body>
   <main>
     <h1>Yummy Buffer</h1>
-    <div class="target">Цель буфера вперёд — 10 минут</div>
+    <div class="target">Буфер HLS — до 10 минут назад и вперёд</div>
     <label for="showCounter">Счётчик в углу <input id="showCounter" type="checkbox" checked></label>
     <label for="showTimeline">Загруженные участки на шкале <input id="showTimeline" type="checkbox" checked></label>
     <label for="recoverVideo">Восстановление картинки <input id="recoverVideo" type="checkbox" checked></label>
-    <p>Назад сохраняется уже просмотренное видео. При скрытых индикаторах подгрузка продолжается.</p>
+    <label for="prefetchNext">Подгружать следующую серию в Kodik <input id="prefetchNext" type="checkbox" checked></label>
     <p id="status" role="status" aria-live="polite"></p>
+    <a class="library-link" href="library.html" target="_blank" rel="noopener">Мій список</a>
+    <details>
+      <summary>Копіювання списку</summary>
+      <ul id="animeEntries"></ul>
+      <button type="button" id="copyAnime" disabled>Скопіювати список</button>
+      <p id="animeStatus" role="status"></p>
+    </details>
+    <details>
+      <summary>Синхронізація списку</summary>
+      <p id="syncState">Вимкнено. Список зберігається в браузері.</p>
+      <form id="animeSync">
+        <label>HTTPS-адреса сервера <input type="url" id="animeServer" required placeholder="https://anime-list.example.com"></label>
+        <button type="button" id="createAnimeSync">Створити свій список</button>
+        <label>Ключ запису <input type="password" id="animeKey" autocomplete="off" maxlength="512" required></label>
+        <button type="submit">Підключити наявний список</button>
+        <button type="button" id="verifyAnimeSync" hidden>Перевірити ключ</button>
+        <button type="button" id="transferAnimeSync" hidden>Перенести мій список</button>
+        <button type="button" id="copyAnimeReadKey" hidden>Скопіювати ключ читання</button>
+        <button type="button" id="disableAnimeSync" hidden>Вимкнути</button>
+        <button type="button" id="deleteAnimeSync" hidden>Видалити мій список на сервері</button>
+      </form>
+      <p id="syncStatus" role="status"></p>
+      <details>
+        <summary>Що зберігається на сервері</summary>
+        <p>Синхронізація необов’язкова. Без неї список зберігається лише в браузері. На сервері зберігаються назви й посилання на тайтли, статуси, оцінки та час зміни. Щоб обмежити створення списків, сервер зберігає добовий хеш IP-адреси.</p>
+        <p>Сервер зберігає лише хеші ключів. Ключ читання можна повторно скопіювати на пристрої, де створено список. Власник сервера й адміністратор Cloudflare D1 технічно можуть прочитати назви й оцінки.</p>
+        <p>Після видалення списку з сервера записи в браузері лишаться. Сервер також видаляє списки після року без звернень.</p>
+      </details>
+    </details>
   </main>
   <script src="popup.js"></script>
+  <script src="anime-list.js"></script>
+  <script src="anime-settings.js"></script>
 </body>
 </html>

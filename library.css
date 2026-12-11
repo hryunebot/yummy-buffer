@@ -1,0 +1,125 @@
+:root {
+  color-scheme: dark;
+  font: 16px/1.45 system-ui, sans-serif;
+  background: #161922;
+  color: #f0f2f8;
+  --surface: #202533;
+  --line: #3a4356;
+  --muted: #b9c2d7;
+  --accent: #ff898e;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 880px; margin: 0 auto; padding: 52px 24px; }
+h1, h2, p { margin: 0; }
+h1 { margin-top: 4px; font-size: clamp(30px, 6vw, 42px); line-height: 1.12; }
+.brand { color: var(--muted); font-size: 14px; }
+
+.continue {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-top: 26px;
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.continue[hidden] { display: none; }
+.continue h2 { font-size: 18px; overflow-wrap: anywhere; }
+.continue p { margin-top: 3px; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
+.continue-link {
+  padding: 9px 14px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #22171d;
+  font-weight: 650;
+  text-decoration: none;
+}
+.continue-link:hover { background: #ffa9ad; }
+
+.filters {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 32px;
+}
+label { display: grid; gap: 5px; color: var(--muted); font-size: 14px; }
+input, select {
+  width: 100%;
+  min-height: 42px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: #f0f2f8;
+  font: inherit;
+}
+input::placeholder { color: var(--muted); }
+.new-episodes {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  cursor: pointer;
+}
+.new-episodes input { width: 18px; height: 18px; min-height: 0; margin: 0; accent-color: var(--accent); }
+:is(a, input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+.results { margin-top: 20px; color: var(--muted); font-size: 14px; }
+.group-heading { margin-top: 20px; font-size: 18px; }
+.watching {
+  margin-top: 14px;
+  padding: 0 16px 6px;
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.watching .group-heading { margin-top: 12px; }
+.titles { list-style: none; padding: 0; margin: 10px 0 0; border-top: 1px solid var(--line); }
+.titles:empty { border: 0; }
+.titles li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 118px 60px;
+  align-items: center;
+  gap: 10px;
+  min-height: 53px;
+  padding: 8px 2px;
+  border-bottom: 1px solid var(--line);
+}
+.title { color: #f3f4fa; font-weight: 620; overflow-wrap: anywhere; }
+.title[href] { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: #747e96; }
+.title[href]:hover { color: var(--accent); text-decoration-color: currentColor; }
+.title-status, .title-rating, .title-progress, .title-episodes, .title-next { color: var(--muted); font-size: 14px; }
+.title-progress, .title-episodes, .title-ahead, .title-next { margin-top: 3px; }
+.title-ahead { color: #9be2b8; font-size: 14px; }
+.title-rating { text-align: right; font-variant-numeric: tabular-nums; }
+.watching .titles li { grid-template-columns: minmax(0, 1fr) 52px 108px; }
+.watching .titles li:last-child { border-bottom: 0; }
+.title-resume {
+  justify-self: end;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 620;
+  text-decoration: none;
+}
+.title-resume:hover { border-color: currentColor; }
+
+@media (max-width: 520px) {
+  main { padding: 28px 16px; }
+  .filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .search { grid-column: 1 / -1; }
+  .titles li { grid-template-columns: minmax(0, 1fr) 62px; row-gap: 1px; }
+  .title-info { grid-column: 1 / -1; }
+  .watching .titles li { grid-template-columns: minmax(0, 1fr) auto; row-gap: 6px; }
+  .watching .title-rating { text-align: left; }
+}

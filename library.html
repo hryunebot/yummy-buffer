@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Мій список · Yummy Buffer</title>
+  <link rel="stylesheet" href="library.css">
+</head>
+<body>
+  <main>
+    <header>
+      <p class="brand">Yummy Buffer</p>
+      <h1>Мій список</h1>
+    </header>
+
+    <section id="continuePanel" class="continue" aria-labelledby="continueTitle" hidden>
+      <div>
+        <h2 id="continueTitle"></h2>
+        <p id="continueDetails"></p>
+      </div>
+      <a id="continueLink" class="continue-link" target="_blank" rel="noopener noreferrer">Продовжити</a>
+    </section>
+
+    <div class="filters">
+      <label class="search">
+        Пошук
+        <input id="search" type="search" placeholder="Назва аніме">
+      </label>
+      <label>
+        Статус
+        <select id="statusFilter">
+          <option value="">Усі статуси</option>
+        </select>
+      </label>
+      <label>
+        Оцінка
+        <select id="ratingFilter">
+          <option value="">Усі оцінки</option>
+          <option value="none">Без оцінки</option>
+        </select>
+      </label>
+      <label class="new-episodes">
+        <input id="newEpisodesOnly" type="checkbox">
+        Є нові серії
+      </label>
+    </div>
+
+    <p id="results" class="results" role="status">Завантажуємо список…</p>
+    <section id="watchingSection" class="watching" aria-labelledby="watchingTitle" hidden>
+      <h2 id="watchingTitle" class="group-heading">Дивлюся</h2>
+      <ul id="watchingTitles" class="titles"></ul>
+    </section>
+    <h2 id="otherTitlesHeading" class="group-heading" hidden>Інші тайтли</h2>
+    <ul id="titles" class="titles"></ul>
+    <template id="titleRow">
+      <li>
+        <div class="title-info">
+          <a class="title" target="_blank" rel="noopener noreferrer"></a>
+          <p class="title-progress" hidden></p>
+          <p class="title-episodes" hidden></p>
+          <p class="title-ahead" hidden></p>
+          <p class="title-next" hidden></p>
+        </div>
+        <span class="title-status"></span>
+        <span class="title-rating"></span>
+        <a class="title-resume" target="_blank" rel="noopener noreferrer" hidden>Продовжити</a>
+      </li>
+    </template>
+  </main>
+  <script src="anime-list.js"></script>
+  <script src="anime-episodes.js"></script>
+  <script src="library.js"></script>
+</body>
+</html>

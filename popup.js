@@ -1,6 +1,6 @@
 (() => {
   "use strict";
-  const defaults = { showCounter: true, showTimeline: true, recoverVideo: true };
+  const defaults = { showCounter: true, showTimeline: true, recoverVideo: true, prefetchNext: true };
   const status = document.getElementById("status");
   chrome.storage.local.get(defaults, values => {
     for (const key of Object.keys(defaults)) {

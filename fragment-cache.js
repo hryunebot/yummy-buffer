@@ -3,11 +3,76 @@
 
   const MAX_BYTES = 768 * 1024 * 1024;
   const MAX_FRAGMENT_BYTES = 24 * 1024 * 1024;
+  const PREFETCH_BYTES = 24 * 1024 * 1024;
+  const EXTENDED_BYTES = 128 * 1024 * 1024;
   const READ_TIMEOUT = 120;
   let database;
   let episode;
   let activeEpisode;
   let coverageTimer;
+  let preparedUntil = 0;
+  const preparedRanges = [];
+  let prefetchFinished = false;
+  let reportedFragment = false;
+  let cachedHits = 0;
+  let prefetchedHits = 0;
+  let activeRequests = 0;
+  let trackingNetwork = false;
+
+  function playerKey(value) {
+    const player = new URL(value);
+    player.hash = "";
+    player.searchParams.delete("start_from");
+    player.searchParams.delete("skip_button");
+    player.searchParams.delete("hide_resume_button");
+    player.searchParams.sort();
+    return player;
+  }
+
+  function isPrefetchFrame() {
+    if (window.parent === window || !["#yummy-buffer-next", "#yummy-buffer-next-extended"].includes(location.hash)) return false;
+    const player = new URL(location.href);
+    const number = Number(player.searchParams.get("episode"));
+    return player.pathname.startsWith("/season/") && Number.isSafeInteger(number) && number > 1;
+  }
+
+  const prefetch = isPrefetchFrame();
+  const extended = prefetch && location.hash === "#yummy-buffer-next-extended";
+  const prefetchSeconds = extended ? 600 : 20;
+  const prefetchBytes = extended ? EXTENDED_BYTES : PREFETCH_BYTES;
+
+  function publishNetwork() {
+    const root = document.documentElement;
+    if (!root) return;
+    root.setAttribute("data-yb-network-active", String(activeRequests));
+    root.setAttribute("data-yb-network-last", String(performance.now()));
+    trackingNetwork = true;
+  }
+
+  function prefetchTarget() {
+    const video = document.querySelector("video");
+    return video?.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0
+      ? Math.min(prefetchSeconds, video.duration) : prefetchSeconds;
+  }
+
+  function reportPrefetch(status, reason) {
+    const video = document.querySelector("video");
+    window.parent.postMessage({
+      type: "yummy-buffer:next-status", status, reason, seconds: preparedUntil, targetSeconds: prefetchTarget(),
+      completeEpisode: video?.readyState >= 1 && video.duration > 0 && preparedUntil + 0.05 >= video.duration,
+    }, "*");
+  }
+
+  function notePrepared(start, end) {
+    if (!prefetch || prefetchFinished || !Number.isFinite(start) || !Number.isFinite(end)) return;
+    preparedRanges.push([start, end]);
+    preparedRanges.sort((a, b) => a[0] - b[0]);
+    while (preparedRanges.length && preparedRanges[0][0] <= preparedUntil + 0.3) {
+      preparedUntil = Math.max(preparedUntil, preparedRanges.shift()[1]);
+    }
+    prefetchFinished = preparedUntil + 0.05 >= prefetchTarget();
+    reportPrefetch(prefetchFinished ? "ready" : "loading");
+  }
 
   function publishCache(bytes, error) {
     const root = document.documentElement;
@@ -23,38 +88,64 @@
 
   function openDatabase() {
     return database ??= new Promise((resolve, reject) => {
-      const request = indexedDB.open("yummy-buffer-fragments", 2);
+      const request = indexedDB.open("yummy-buffer-fragments", 3);
       request.onupgradeneeded = event => {
         const db = request.result;
         if (event.oldVersion === 0) {
           db.createObjectStore("fragments").createIndex("savedAt", "savedAt");
           db.createObjectStore("state");
         }
-        request.transaction.objectStore("fragments").createIndex("coverage", "coverage");
+        const fragments = request.transaction.objectStore("fragments");
+        if (event.oldVersion < 2) fragments.createIndex("coverage", "coverage");
+        fragments.createIndex("prefetchSize", "prefetchSize");
+        if (event.oldVersion > 0) {
+          const state = request.transaction.objectStore("state");
+          state.delete("episode");
+          state.delete("prepared");
+          // Preserve v2 payloads and include previously prefetched bytes in their episode budgets.
+          const entries = fragments.openCursor();
+          entries.onsuccess = () => {
+            const cursor = entries.result;
+            if (!cursor) return;
+            const entry = cursor.value;
+            if (entry.prefetched && entry.episodeId) {
+              entry.prefetchSize = [entry.episodeId, entry.data.byteLength];
+              cursor.update(entry);
+            }
+            cursor.continue();
+          };
+        }
       };
       request.onsuccess = () => {
-        request.result.onversionchange = () => request.result.close();
+        request.result.onversionchange = () => {
+          request.result.close();
+          database = undefined;
+        };
         resolve(request.result);
       };
-      request.onerror = () => reject(request.error);
-      request.onblocked = () => reject(new Error("Fragment cache is blocked"));
+      request.onerror = () => {
+        database = undefined;
+        reject(request.error);
+      };
     });
   }
 
   function scheduleCoverage() {
-    if (coverageTimer) return;
+    if (prefetch || coverageTimer) return;
     coverageTimer = setTimeout(async () => {
       coverageTimer = null;
-      const current = episode;
-      if (!current) return;
+      const activation = activeEpisode;
+      if (!activation) return;
       try {
-        const id = await activeEpisode;
+        const id = await activation;
         const db = await openDatabase();
+        if (!id || !isCurrentActivation(activation)) return;
         const transaction = db.transaction(["fragments", "state"]);
         const index = transaction.objectStore("fragments").index("coverage");
-        const usage = transaction.objectStore("state").get("bytes");
+        const state = transaction.objectStore("state");
+        const usage = state.get("bytes");
         usage.onsuccess = () => {
-          if (episode === current && !document.documentElement?.hasAttribute("data-yb-cache-bytes")) {
+          if (isCurrentActivation(activation)) {
             document.documentElement?.setAttribute("data-yb-cache-bytes", String(usage.result || 0));
           }
         };
@@ -63,8 +154,10 @@
         cursorRequest.onsuccess = () => {
           const cursor = cursorRequest.result;
           if (!cursor) {
-            if (episode === current) {
-              document.documentElement?.setAttribute("data-yb-cache-ranges", JSON.stringify(ranges));
+            if (isCurrentActivation(activation)) {
+              const root = document.documentElement;
+              root?.setAttribute("data-yb-cache-ranges-url", location.href);
+              root?.setAttribute("data-yb-cache-ranges", JSON.stringify(ranges));
             }
             return;
           }
@@ -78,26 +171,11 @@
     }, 250);
   }
 
-  async function activateEpisode(current) {
-    const [id, db] = await Promise.all([diskKey(current), openDatabase()]);
-    return new Promise((resolve, reject) => {
-      const transaction = db.transaction(["fragments", "state"], "readwrite");
-      const state = transaction.objectStore("state");
-      const previous = state.get("episode");
-      previous.onsuccess = () => {
-        if (previous.result && previous.result !== id) {
-          transaction.objectStore("fragments").clear();
-          state.put(0, "bytes");
-        }
-        state.put(id, "episode");
-      };
-      transaction.oncomplete = () => resolve(id);
-      transaction.onabort = () => reject(transaction.error || new Error("Cache reset aborted"));
-    });
+  function isCurrentActivation(activation) {
+    return activeEpisode === activation && playerKey(location.href).href === episode;
   }
 
-  async function get(key, activation) {
-    await activation;
+  async function get(key) {
     key = await diskKey(key);
     const db = await openDatabase();
     return new Promise((resolve, reject) => {
@@ -111,30 +189,52 @@
     // Playback may transfer and detach the original ArrayBuffer as soon as it receives it.
     entry.data = entry.data.slice(0);
     const id = await activation;
-    if (entry.coverage) entry.coverage.unshift(id);
+    if (!id) return;
+    entry.episodeId = id;
+    entry.prefetched = prefetch;
+    if (prefetch) entry.prefetchSize = [id, entry.data.byteLength];
+    if (entry.coverage) entry.coverage = [id, ...entry.coverage];
     key = await diskKey(key);
     const db = await openDatabase();
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(["fragments", "state"], "readwrite");
       const fragments = transaction.objectStore("fragments");
       const state = transaction.objectStore("state");
-      const prior = fragments.get(key);
+      const prior = fragments.getKey(key);
       const usage = state.get("bytes");
-      const current = state.get("episode");
       let committedBytes;
-      current.onsuccess = () => {
-        if (current.result !== id) return;
-        let bytes = (usage.result || 0) - (prior.result?.data.byteLength || 0);
+      usage.onsuccess = () => {
+        let bytes = usage.result || 0;
+        // Another player or a slow disk read may have populated this exact resource first.
+        if (prior.result !== undefined) {
+          committedBytes = bytes;
+          return;
+        }
         const writeEntry = () => {
           committedBytes = bytes + entry.data.byteLength;
           fragments.put(entry, key);
           state.put(committedBytes, "bytes");
         };
+        if (prefetch) {
+          if (entry.data.byteLength > prefetchBytes || bytes + entry.data.byteLength > MAX_BYTES) return;
+          let preparedBytes = entry.data.byteLength;
+          const range = IDBKeyRange.bound([id], [id, []]);
+          const sizes = fragments.index("prefetchSize").openKeyCursor(range);
+          sizes.onsuccess = () => {
+            const cursor = sizes.result;
+            if (!cursor) {
+              writeEntry();
+              return;
+            }
+            preparedBytes += cursor.key[1];
+            if (preparedBytes <= prefetchBytes) cursor.continue();
+          };
+          return;
+        }
         if (bytes + entry.data.byteLength <= MAX_BYTES) {
           writeEntry();
           return;
         }
-        fragments.delete(key);
         const cursorRequest = fragments.index("savedAt").openCursor();
         cursorRequest.onsuccess = () => {
           const cursor = cursorRequest.result;
@@ -156,16 +256,18 @@
     if (!context.frag || context.part || context.responseType !== "arraybuffer") return null;
     const url = new URL(context.url, location.href);
     if (url.protocol !== "https:") return null;
-    const player = new URL(location.href);
-    player.hash = "";
-    player.searchParams.delete("start_from");
-    player.searchParams.sort();
+    const player = playerKey(location.href);
     if (episode !== player.href) {
       episode = player.href;
-      activeEpisode = activateEpisode(episode);
+      activeEpisode = diskKey(episode);
+      cachedHits = 0;
+      prefetchedHits = 0;
       document.documentElement?.removeAttribute("data-yb-cache-ranges");
+      document.documentElement?.removeAttribute("data-yb-cache-ranges-url");
       document.documentElement?.removeAttribute("data-yb-cache-bytes");
       document.documentElement?.removeAttribute("data-yb-cache-status");
+      document.documentElement?.removeAttribute("data-yb-cache-hits");
+      document.documentElement?.removeAttribute("data-yb-prefetched-hits");
       scheduleCoverage();
     }
     return JSON.stringify([episode, url.href, context.rangeStart, context.rangeEnd]);
@@ -182,6 +284,7 @@
       this.enabled = !config.progressive;
       this.pending = null;
       this.fallbackStats = {};
+      this.endNetwork = null;
     }
 
     get stats() { return this.delegate.stats || this.fallbackStats; }
@@ -190,6 +293,11 @@
     getResponseHeader(name) { return this.delegate.getResponseHeader?.(name) ?? null; }
 
     load(context, config, callbacks) {
+      if (!prefetch && context.frag && !trackingNetwork) publishNetwork();
+      if (prefetch && !reportedFragment && context.frag) {
+        reportedFragment = true;
+        window.parent.postMessage({ type: "yummy-buffer:probe-phase", phase: "fragment" }, "*");
+      }
       let key;
       try {
         if (this.enabled && globalThis.indexedDB) key = keyFor(context);
@@ -200,9 +308,43 @@
       const coverage = key && type === "main" && Number.isFinite(start) && start >= 0 &&
         Number.isFinite(end) && end > start ? [start, end] : undefined;
 
+      const abortRequest = () => {
+        this.stats.aborted = true;
+        callbacks.onAbort?.(this.stats, context, null);
+      };
       const loadFromNetwork = () => {
-        this.delegate.load(context, config, {
-          ...callbacks,
+        if (prefetch && (prefetchFinished || !key || start >= prefetchTarget())) {
+          abortRequest();
+          return;
+        }
+        const networkCallbacks = { ...callbacks };
+        if (!prefetch && context.frag) {
+          this.endNetwork?.();
+          activeRequests++;
+          publishNetwork();
+          if (activeRequests === 1 && window.parent !== window) {
+            const parentOrigin = URL.parse(document.referrer)?.origin;
+            if (["https://old.yummyani.me", "https://old.yummy-ani.me"].includes(parentOrigin)) {
+              window.parent.postMessage({ type: "yummy-buffer:network-active",
+                episode: Number(new URL(location.href).searchParams.get("episode")) }, parentOrigin);
+            }
+          }
+          const endNetwork = () => {
+            if (this.endNetwork !== endNetwork) return;
+            this.endNetwork = null;
+            activeRequests--;
+            publishNetwork();
+          };
+          this.endNetwork = endNetwork;
+          for (const event of ["onSuccess", "onError", "onTimeout", "onAbort"]) {
+            networkCallbacks[event] = (...args) => {
+              endNetwork();
+              return callbacks[event]?.(...args);
+            };
+          }
+        }
+        const delegateCallbacks = {
+          ...networkCallbacks,
           onSuccess: (response, stats, loadedContext, details) => {
             const { data } = response;
             if (key && data instanceof ArrayBuffer && data.byteLength > 0 && data.byteLength <= MAX_FRAGMENT_BYTES) {
@@ -211,14 +353,36 @@
                 : stats.tload - stats.trequest;
               save(key, { data, elapsed, coverage, savedAt: Date.now() }, activation)
                 .then(bytes => {
-                  if (bytes === undefined || activeEpisode !== activation) return;
+                  if (!isCurrentActivation(activation)) return;
+                  if (prefetch) {
+                    if (bytes === undefined) {
+                      prefetchFinished = true;
+                      reportPrefetch("failed", "capacity");
+                    } else if (coverage) {
+                      notePrepared(start, end);
+                    }
+                    return;
+                  }
+                  if (bytes === undefined) return;
                   publishCache(bytes);
                   scheduleCoverage();
-                }, error => publishCache(undefined, error));
+                }, error => {
+                  if (!isCurrentActivation(activation)) return;
+                  if (prefetch) {
+                    prefetchFinished = true;
+                    reportPrefetch("failed");
+                  } else publishCache(undefined, error);
+                });
             }
-            callbacks.onSuccess(response, stats, loadedContext, details);
+            networkCallbacks.onSuccess(response, stats, loadedContext, details);
           },
-        });
+        };
+        try {
+          this.delegate.load(context, config, delegateCallbacks);
+        } catch (error) {
+          this.endNetwork?.();
+          throw error;
+        }
       };
 
       if (!key) {
@@ -245,13 +409,22 @@
           trequest: start, tfirst: start, tload: end,
         });
         if (stats.loading) Object.assign(stats.loading, { start, first: start, end });
+        if (entry.coverage) notePrepared(entry.coverage[1], entry.coverage[2]);
+        if (!prefetch && isCurrentActivation(activation)) {
+          document.documentElement?.setAttribute("data-yb-cache-hits", String(++cachedHits));
+          if (entry.prefetched) {
+            document.documentElement?.setAttribute("data-yb-prefetched-hits", String(++prefetchedHits));
+          }
+          scheduleCoverage();
+        }
         callbacks.onSuccess({ url: context.url, data: entry.data }, stats, context, null);
       };
       pending.timer = setTimeout(finish, READ_TIMEOUT);
-      get(key, activation).then(finish, () => finish());
+      get(key).then(finish, () => finish());
     }
 
     abort() {
+      this.endNetwork?.();
       const pending = this.pending;
       if (!pending) {
         this.delegate.abort();
@@ -264,6 +437,7 @@
     }
 
     destroy() {
+      this.endNetwork?.();
       if (this.pending) clearTimeout(this.pending.timer);
       this.pending = null;
       this.delegate.destroy();
@@ -271,4 +445,13 @@
   }
 
   globalThis.YummyCachedFragmentLoader = CachedFragmentLoader;
+  if (prefetch) {
+    globalThis.YummyBufferPrefetchTarget = prefetchSeconds;
+    // A very short episode may finish loading before the video reports its duration.
+    const checkDuration = () => {
+      if (preparedUntil > 0 && preparedUntil + 0.05 >= prefetchTarget()) notePrepared(0, preparedUntil);
+    };
+    document.addEventListener("loadedmetadata", checkDuration, true);
+    document.addEventListener("durationchange", checkDuration, true);
+  }
 })();

@@ -1,18 +1,28 @@
 {
   "manifest_version": 3,
   "name": "Yummy Buffer",
-  "version": "1.6.8",
+  "version": "1.9.7",
   "options_ui": {
     "page": "popup.html",
     "open_in_tab": false
   },
   "permissions": ["storage"],
+  "optional_host_permissions": ["https://*/*"],
+  "background": { "service_worker": "anime-sync.js" },
   "action": {
     "default_title": "Yummy Buffer — настройки",
     "default_popup": "popup.html"
   },
-  "description": "Увеличенный буфер Kodik и показ фактического запаса видео на old.yummyani.me",
+  "description": "Буфер і збереження позиції для Kodik, Alloha та CVH на Ямі.",
   "content_scripts": [
+    {
+      "matches": [
+        "https://old.yummyani.me/catalog/item/*",
+        "https://old.yummy-ani.me/catalog/item/*"
+      ],
+      "js": ["players.js", "anime-list.js", "anime-title.js", "playback-progress.js", "prefetch-next.js"],
+      "run_at": "document_idle"
+    },
     {
       "matches": [
         "https://old.yummyani.me/*",
@@ -46,6 +56,19 @@
         "frame-watchdog.js",
         "content.js"
       ],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": ["https://alloha.yani.tv/*", "https://ru.yummyani.me/iframeCVH.html*", "https://player.cdnvideohub.com/s2/*/frame/*"],
+      "js": ["players.js", "external-hls.js"],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": ["https://alloha.yani.tv/*", "https://ru.yummyani.me/iframeCVH.html*", "https://player.cdnvideohub.com/s2/*/frame/*"],
+      "js": ["players.js", "buffer-ranges.js", "frame-watchdog.js", "content.js"],
       "run_at": "document_start",
       "all_frames": true
     }
