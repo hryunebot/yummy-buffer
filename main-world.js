@@ -7,6 +7,7 @@
   const FRAGMENT_RETRY_DELAY_MS = 500;
   const FRAGMENT_MAX_RETRY_DELAY_MS = 2000;
   const TARGET = Object.freeze({
+    ...(prefetchSeconds ? { startPosition: 0 } : {}),
     maxBufferLength: TARGET_SECONDS,
     maxMaxBufferLength: TARGET_SECONDS,
     maxBufferSize: prefetchSeconds === 20 ? 24000000 : prefetchSeconds ? 128 * 1024 * 1024 : 200000000,
@@ -151,14 +152,31 @@
       if (event.target instanceof HTMLMediaElement) event.stopImmediatePropagation();
     }, true);
     const videos = new WeakSet();
-    const RETRY_DELAY = 1500;
+    const CLICK_RETRY_DELAYS = [1500, 5500];
     let clicks = 0;
-    let firstClickAt = 0;
+    let clickTimer;
+    let clickFinished = false;
+    let playbackRejected = false;
     let pageReady = document.readyState === "complete";
     function report(phase) {
       window.parent.postMessage({ type: "yummy-buffer:probe-phase", phase }, "*");
     }
     report("initialized");
+    function hasSource(video) {
+      return Boolean(video.currentSrc || video.srcObject || video.getAttribute("src")?.trim() ||
+        video.querySelector('source[src]:not([src=""])'));
+    }
+    function stopButtonRetries() {
+      clickFinished = true;
+      clearTimeout(clickTimer);
+      clickTimer = undefined;
+    }
+    function rejectPlayback(phase) {
+      if (playbackRejected) return;
+      playbackRejected = true;
+      stopButtonRetries();
+      report(phase);
+    }
     function startMuted() {
       const media = document.querySelectorAll("video");
       for (const video of media) {
@@ -167,29 +185,31 @@
         report("video");
         function start() {
           video.muted = true;
-          if (!video.paused) return;
+          if (!hasSource(video)) return;
+          stopButtonRetries();
+          if (!video.paused || playbackRejected) return;
           video.play().catch(error => {
-            if (error.name === "NotAllowedError") report("blocked");
-            else if (video.currentSrc && error.name === "NotSupportedError") report("media-error");
+            if (error.name === "NotAllowedError") rejectPlayback("blocked");
+            else if (video.currentSrc && error.name === "NotSupportedError") rejectPlayback("media-error");
           });
         }
         video.addEventListener("loadedmetadata", start, { once: true });
         video.addEventListener("play", () => { video.muted = true; });
-        video.addEventListener("error", () => report("media-error"), { once: true });
+        video.addEventListener("error", () => rejectPlayback("media-error"), { once: true });
         start();
       }
-      if (media.length || !pageReady || clicks >= 2 ||
-          (clicks && performance.now() - firstClickAt < RETRY_DELAY)) return;
+      // Kodik can insert an empty video before its normal Play button initializes HLS.
+      if (!clickFinished && Array.from(media).some(hasSource)) stopButtonRetries();
+      if (!pageReady || clickFinished || clickTimer !== undefined || clicks > CLICK_RETRY_DELAYS.length) return;
       const playButton = document.querySelector(".play_background > a.play_button");
-      if (!playButton?.getClientRects().length) return;
-      clicks += 1;
-      if (clicks === 1) {
-        firstClickAt = performance.now();
-        report("clicked");
-        setTimeout(startMuted, RETRY_DELAY + 25);
-      } else {
-        report("retried");
+      if (!playButton?.getClientRects().length || playButton.getAttribute("aria-disabled") === "true" ||
+          playButton.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) === false) return;
+      const delay = CLICK_RETRY_DELAYS[clicks++];
+      if (delay !== undefined) {
+        // Kodik may attach its listener after first paint without changing the DOM.
+        clickTimer = setTimeout(() => { clickTimer = undefined; startMuted(); }, delay);
       }
+      report(clicks === 1 ? "clicked" : "retried");
       playButton.click();
     }
     document.addEventListener("play", event => {
@@ -203,7 +223,9 @@
     window.addEventListener("load", ready, { once: true });
     function watchVideos() {
       startMuted();
-      new MutationObserver(startMuted).observe(document.documentElement, { childList: true, subtree: true });
+      new MutationObserver(startMuted).observe(document.documentElement, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "hidden", "aria-disabled"],
+      });
     }
     if (document.documentElement) watchVideos();
     else document.addEventListener("DOMContentLoaded", watchVideos, { once: true });

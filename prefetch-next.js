@@ -4,6 +4,7 @@
   const START_RESERVE = 30;
   const STOP_RESERVE = 12;
   const PROBE_TIMEOUT = 25000;
+  const STARTUP_TIMEOUT = 45000;
   const TARGET_SECONDS = 20;
   const EXTENDED_TARGET = 600;
   const EXTENDED_RESERVE = 90;
@@ -28,6 +29,21 @@
     blocked: "браузер очікує натискання",
     "media-error": "помилка відео",
     fragment: "перший фрагмент запитано",
+    offset: "очікую на перші секунди серії",
+  };
+  const failureLabels = {
+    "cache-full": "кеш заповнений; очікуємо вільного місця",
+    "episode-limit": "досягнуто ліміту кешу для наступної серії",
+    capacity: "досягнуто ліміту кешу",
+    quota: "браузеру бракує місця для відеокешу",
+    storage: "браузер не зміг відкрити або записати відеокеш",
+    "unsupported-loader": "цей режим плеєра не підтримує кешування",
+    blocked: "браузер призупинив запуск фонового плеєра",
+    "media-error": "фоновий плеєр повідомив про помилку відео",
+    opening: "фоновий плеєр Kodik не відповів",
+    starting: "Kodik не почав завантажувати відео вчасно",
+    fragment: "перші фрагменти відео не вдалося зберегти вчасно",
+    offset: "Kodik почав завантаження із середини серії",
   };
 
   let enabled = false;
@@ -47,6 +63,9 @@
   let phase = "";
   let retryTimer = null;
   let failures = 0;
+  let failureReason = "";
+  let neededCacheBytes = 0;
+  let retryOnPause = false;
   let scheduled = false;
   const probeWindows = new WeakSet();
   const status = document.createElement("p");
@@ -56,11 +75,14 @@
   const retryButton = document.createElement("button");
   retryButton.type = "button";
   retryButton.textContent = "Повторити";
-  retryButton.style.marginInlineStart = "0.5em";
+  retryButton.style.cssText = "margin-inline-start:.5em;padding:2px 8px;border:1px solid currentColor;border-radius:4px;background:transparent;color:inherit;font:inherit;cursor:pointer";
   retryButton.hidden = true;
   status.append(description, retryButton);
   retryButton.addEventListener("click", () => {
     failures = 0;
+    failureReason = "";
+    neededCacheBytes = 0;
+    retryOnPause = true;
     refresh();
   });
 
@@ -69,7 +91,9 @@
     document.documentElement.dataset.ybNextSeconds = String(Math.floor(seconds));
     const selectors = document.querySelector("#video .selectors");
     if (selectors && selectors.nextElementSibling !== status) selectors.after(status);
-    const label = extended && state === "loading" ? "завантажую наступну серію" : labels[state];
+    const exhausted = failures > RETRY_DELAYS.length;
+    const problem = (state === "failed" || (exhausted && state === "partial")) && failureLabels[failureReason];
+    const label = problem || (extended && state === "loading" ? "завантажую наступну серію" : labels[state]);
     status.hidden = !label;
     document.documentElement.dataset.ybNextPhase = phase;
     const showProgress = seconds > 0 && ["partial", "loading", "ready"].includes(state);
@@ -101,7 +125,7 @@
     const next = new URL(current);
     next.searchParams.set("episode", String(episode + 1));
     next.searchParams.delete("skip_button");
-    next.searchParams.delete("start_from");
+    next.searchParams.set("start_from", "0");
     next.searchParams.delete("hide_resume_button");
     next.hash = "yummy-buffer-next";
     return { candidate: { source: current.href, origin: current.origin, episode, next: next.href }, player: activeFrame };
@@ -126,14 +150,24 @@
     hasPlayed = false;
     pausedAt = null;
     failures = 0;
+    failureReason = "";
+    neededCacheBytes = 0;
+    retryOnPause = false;
     seconds = 0;
     target = TARGET_SECONDS;
     phase = "";
   }
 
-  function failProbe(reason) {
+  function failProbe(reason, requiredBytes) {
+    neededCacheBytes = reason === "cache-full" && Number.isSafeInteger(requiredBytes) && requiredBytes > 0
+      ? requiredBytes : 0;
+    failureReason = Object.hasOwn(failureLabels, reason) ? reason :
+      ["blocked", "media-error", "fragment", "offset"].includes(phase) ? phase : phase ? "starting" : "opening";
     stopProbe();
-    if (reason === "capacity") failures = RETRY_DELAYS.length;
+    retryOnPause = false;
+    if (["capacity", "cache-full", "episode-limit", "quota", "unsupported-loader"].includes(reason)) {
+      failures = RETRY_DELAYS.length;
+    }
     const delay = RETRY_DELAYS[failures++];
     if (delay !== undefined) {
       retryTimer = setTimeout(() => {
@@ -159,7 +193,7 @@
     frame.src = url.href;
     phase = "";
     probe = {
-      frame, origin: candidate.origin, observed: 0,
+      frame, origin: candidate.origin, observed: 0, phases: new Set(), started: Date.now(),
       timeout: setTimeout(failProbe, PROBE_TIMEOUT),
     };
     document.body.append(frame);
@@ -177,7 +211,13 @@
     event.stopImmediatePropagation();
     if (event.source !== probe?.frame.contentWindow || event.origin !== probe.origin) return;
     if (event.data?.type === "yummy-buffer:probe-phase" && Object.hasOwn(phases, event.data.phase)) {
-      if (phase !== "fragment") phase = event.data.phase;
+      if (!["fragment", "offset"].includes(phase) || event.data.phase === "offset") phase = event.data.phase;
+      if (!probe.phases.has(event.data.phase) && probe.observed === 0) {
+        probe.phases.add(event.data.phase);
+        const remaining = STARTUP_TIMEOUT - (Date.now() - probe.started);
+        clearTimeout(probe.timeout);
+        probe.timeout = setTimeout(failProbe, Math.max(0, Math.min(PROBE_TIMEOUT, remaining)));
+      }
       publish("loading");
       return;
     }
@@ -196,11 +236,13 @@
       publish(state);
     } else if (state === "ready" && loaded > 0 && loaded + 0.05 >= target) {
       stopProbe();
+      retryOnPause = false;
+      failureReason = "";
       ready = true;
       completeEpisode = event.data.completeEpisode === true || target < TARGET_SECONDS;
       seconds = target;
       refresh();
-    } else failProbe(event.data.reason);
+    } else failProbe(event.data.reason, event.data.requiredBytes);
   }, true);
 
   function refresh() {
@@ -225,6 +267,10 @@
       (playing || settledPause) && playback.networkBusy === false && playback.networkIdleMs >= NETWORK_IDLE_MS &&
       Date.now() - edgeChangedAt >= NETWORK_IDLE_MS;
     const canExtend = idle && reserve >= 1 && reserve + 1 >= Math.min(EXTENDED_RESERVE, remaining);
+    const pausedWithReserve = !playing && hasPlayed && playback?.confirmed && !playback.seeking &&
+      !playback.ended && document.visibilityState === "visible" && playback.networkBusy === false &&
+      reserve >= 1 && reserve + 1 >= Math.min(EXTENDED_RESERVE, remaining);
+    const canPrepare = playing || (pausedWithReserve && (retryOnPause || canExtend));
     if (ready) {
       if (extended || completeEpisode || !canExtend) {
         publish("ready");
@@ -235,7 +281,7 @@
       failures = 0;
       target = EXTENDED_TARGET;
     }
-    if (probe && (extended ? !canExtend : !playing || reserve + 1 < Math.min(STOP_RESERVE, remaining))) {
+    if (probe && (extended ? !canExtend : !canPrepare || reserve + 1 < Math.min(STOP_RESERVE, remaining))) {
       stopProbe();
     }
     if (probe) return;
@@ -243,7 +289,7 @@
       publish(seconds > 0 ? "partial" : retryTimer !== null ? "retrying" : "failed");
       return;
     }
-    if (extended ? canExtend : playing && reserve >= 1 && reserve + 1 >= Math.min(START_RESERVE, remaining)) {
+    if (extended ? canExtend : canPrepare && reserve >= 1 && reserve + 1 >= Math.min(START_RESERVE, remaining)) {
       startProbe();
     } else publish(seconds > 0 ? "partial" : "waiting");
   }
@@ -252,6 +298,16 @@
     // A WindowProxy can survive a same-origin iframe navigation. Verify the episode as well.
     if (!player || event.source !== player.contentWindow || event.origin !== candidate?.origin ||
         event.data?.episode !== candidate.episode) return;
+    if (event.data.type === "yummy-buffer:cache-room") {
+      if (failureReason === "cache-full" && neededCacheBytes > 0 &&
+          Number.isSafeInteger(event.data.freeBytes) && event.data.freeBytes >= neededCacheBytes) {
+        failures = 0;
+        failureReason = "";
+        neededCacheBytes = 0;
+        refresh();
+      }
+      return;
+    }
     if (event.data.type === "yummy-buffer:network-active") {
       if (playback) playback = { ...playback, networkBusy: true, networkIdleMs: 0 };
       edgeChangedAt = Date.now();
