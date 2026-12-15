@@ -412,7 +412,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id) return false;
   if (sender.frameId === 0 && ["anime:save", "anime:delete", "anime:rate"].includes(message?.type)) {
     const title = identity(sender.url);
-    if (!title) return false;
+    if (!title || (message.editorTitleId !== undefined && title.id !== message.editorTitleId)) return false;
     updateLocal(() => saveRecord(message, title)).then(record => {
       respond(record ? { ok: true, record } : { ok: false, conflict: true });
       if (record) requestSync();

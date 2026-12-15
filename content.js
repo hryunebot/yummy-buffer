@@ -11,6 +11,36 @@
 
 
   if (players && (!external || !externalParent)) return;
+  // The next-episode frame can return before the normal overlay is created.
+  // Connect storage here so it always uses the same limit as playback.
+  if (site || /(^|\.)kodik(?:player\.com|\.info|\.biz)$/.test(location.hostname)) {
+    const updated = new Set();
+    function apply(key,value) {
+      const root = document.documentElement;
+      if (!root) return;
+      if (key === "slowNetwork") {
+        root.dataset.ybSlow = value === false ? "off" : "on";
+        return;
+      }
+      const mib = [512,1024,2048,4096,8192].includes(value) ? value : 2048;
+      if (root.dataset.ybCacheMiB === String(mib)) return;
+      root.dataset.ybCacheMiB = String(mib);
+      document.dispatchEvent(new Event("yb-cache-budget"));
+    }
+    const defaults = {cacheLimitMiB:2048,slowNetwork:true};
+    chrome.storage.onChanged.addListener((diff,area) => {
+      if (area !== "local") return;
+      for (const key of Object.keys(defaults)) {
+        if (!diff[key]) continue;
+        updated.add(key);
+        apply(key,diff[key].newValue);
+      }
+    });
+    chrome.storage.local.get(defaults, data => {
+      if (chrome.runtime?.lastError) return;
+      for (const key of Object.keys(defaults)) if (!updated.has(key)) apply(key,data[key]);
+    });
+  }
   const preferences = { showCounter: true, autoHideCounter: true, showTimeline: true, recoverVideo: true,
     cacheFullEpisode: true };
   const COUNTER_DELAY = 3000;
@@ -52,9 +82,9 @@
     const ready = preferences.cacheFullEpisode && data.ybDiskState === "ready" && matchesPlayer(data.ybDiskUrl) &&
       network.networkBusy === false && network.networkIdleMs > 2000 &&
       !video.seeking && !video.error && !video.ended && video.played.length > 0 &&
-      ahead >= Math.min(30,video.duration-video.currentTime)-0.25;
+      ahead >= Math.min(data.ybSlow==="on" ? 90 : 30,video.duration-video.currentTime)-0.25;
     window.top.postMessage({type:"yb:watch",player:site.name,episode:state.episode,season:state.season,
-      voice:state.voice,next:!!state.next,time:video.currentTime,duration:video.duration,started:video.played.length>0,
+      voice:state.voice,next:!!state.next,available:state.available||0,time:video.currentTime,duration:video.duration,started:video.played.length>0,
       paused:video.paused,seeking:video.seeking,ended:video.ended,restored,ready,
       room:data.ybRoomRevision,disk:diskSummary(data),failed:data.ybDiskState==="failed"},site.topOrigin);
   }
@@ -106,8 +136,8 @@
         if(v && !v.paused && v.readyState>=1)v.pause();
         data.ybDiskRequest="run";
         document.dispatchEvent(new Event("yb-disk-control"));
-        window.top.postMessage({type:"yb:stage",state:data.ybDiskState,reason:data.ybDiskReason,voice:state.voice,
-          seconds:Number(data.ybDiskSeconds)},site.topOrigin);
+        window.top.postMessage({type:"yb:stage",episode:site.name==="Ashdi" ? site.target : state.episode,season:state.season||0,diskId:data.ybDiskId,state:data.ybDiskState,reason:data.ybDiskReason,voice:state.voice,
+          seconds:Number(data.ybDiskSeconds),attempt:Number(data.ybDiskAttempt)},site.topOrigin);
       },500);
       return;
     }
@@ -525,8 +555,9 @@
     const started = !video.paused || video.played?.length > 0;
     const remaining = video.duration - video.currentTime;
     const enough = ahead >= 1 && ahead + 1 >= Math.min(580, remaining);
-    const idle = network.networkBusy === false && (enough ? network.networkIdleMs >= 800 :
-      ahead >= 90 && network.networkIdleMs >= 8000);
+    const gentle = data.ybSlow === "on";
+    const idle = network.networkBusy === false && (enough ? network.networkIdleMs >= (gentle ? 1200 : 800) :
+      ahead >= (gentle && !video.paused ? 150 : 90) && network.networkIdleMs >= 8000);
     const allowed = confirmed && started && preferences.cacheFullEpisode && !document.hidden &&
       !video.seeking && !video.ended && !video.error && (!resumeRequest || resumeRequest.applied) && idle;
     data.ybDiskRequest = allowed ? "run" : "pause";
@@ -548,6 +579,8 @@
       const full = ["quota", "cache-full"].includes(data.ybDiskReason);
       return progress + (full ? " · бракує місця" : " · збій");
     }
+    if (state === "waiting" && data.ybDiskReason==="offline") return progress + " · немає мережі";
+    if (state === "waiting" && data.ybDiskReason==="retry-network") return progress + " · повторюю запит";
     if (state === "loading") return progress;
     if (state === "waiting" && seconds > 0) return progress + " · пауза";
     return "";

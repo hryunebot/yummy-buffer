@@ -67,6 +67,22 @@
 
   // Use the same transport and request policy as the player. Never append the
   // background response to MediaSource or tell HLS that playback has moved.
+  const slowMode = () => document.documentElement?.dataset?.ybSlow === "on";
+  const offline = () => globalThis.navigator?.onLine === false;
+  // Keep the player's transport, headers, retry rules and rendition. A stalled
+  // first byte times out sooner than a transfer that is still making progress.
+  function patientOptions(options, background=false) {
+    if (!slowMode()) return options;
+    const total = background ? 90000 : 60000;
+    const initial = background ? 25000 : 15000;
+    const result = { ...options, timeout: Math.max(options?.timeout || 0, total) };
+    const policy = options?.loadPolicy;
+    if (policy) result.loadPolicy = { ...policy,
+      maxTimeToFirstByteMs: Math.max(policy.maxTimeToFirstByteMs || 0, initial),
+      maxLoadTimeMs: Math.max(policy.maxLoadTimeMs || 0, total) };
+    return result;
+  }
+
   function request(job, item, signal) {
     const loader = new job.config.loader(job.config);
     let abort;
@@ -74,9 +90,19 @@
       const fail = () => reject(new Error("network"));
       abort = () => { fail(); loader.abort(); };
       signal.addEventListener("abort", abort, { once: true });
-      loader.load(item.context, { ...job.options, maxRetry: 0 }, {
-        onSuccess: response => resolve(response.data),
-        onError: fail, onTimeout: fail, onAbort: fail,
+      loader.load(item.context, { ...patientOptions(job.options,true), maxRetry: 0 }, {
+        onSuccess(response) {
+          const bytes = response?.data?.byteLength;
+          const {rangeStart,rangeEnd} = item.context;
+          if (!bytes || (rangeEnd && bytes !== rangeEnd - rangeStart)) return fail();
+          resolve(response.data);
+        },
+        onError(response,ctx,details) {
+          const code=Number(response?.code || details?.status || 0);
+          if (code>0 && code<500) reject(new Error("response"));
+          else fail();
+        },
+        onTimeout: fail, onAbort: fail,
       });
     }).finally(() => {
       signal.removeEventListener("abort", abort);
@@ -90,15 +116,17 @@
     let canRun = hidden;
     let stopped = false;
     let revision = 0;
-    let previousPlaylist;
+    let previousPlaylist, alarm;
 
     function report(state, reason, requiredBytes) {
       if (!job) return;
       job.state = state;
-      publish({ state, reason, revision, seconds: job.seconds, target: job.duration, ...(requiredBytes && {requiredBytes}) });
+      job.reason = reason;
+      publish({ state, reason, revision, attempt:job.attempts, seconds: job.seconds, target: job.duration, ...(requiredBytes && {requiredBytes}) });
     }
 
     function pause() {
+      if (alarm != null) { clearTimeout(alarm); alarm=null; }
       canRun = false;
       controller?.abort();
       controller = null;
@@ -114,6 +142,7 @@
       report("loading");
       for (const item of missing) {
         if (!valid()) return;
+        if (slowMode() && offline()) {report("waiting","offline");return;}
         const started = performance.now();
         const data = await request(active, item, signal);
         if (!valid()) return;
@@ -146,20 +175,47 @@
     function resume() {
       if (stopped || !canRun || !job || controller || job.state !== "waiting" ||
           !current(job.activation) || document.hidden || Date.now() < job.retryAt) return;
+      if (slowMode() && offline()) {
+        if (job.reason !== "offline") report("waiting","offline");
+        return;
+      }
       const running = new AbortController();
       const active = job;
       controller = running;
       run(active, running.signal).catch(error => {
-        if (controller !== running || !current(active.activation)) return;
+        if (controller !== running || active !== job || !current(active.activation)) return;
         const network = error.message === "network";
-        if (network && !hidden && active.attempts < 2) {
-          active.retryAt = Date.now() + 3000 * ++active.attempts;
-          report("waiting");
-        } else report("failed", network ? "network" : error.name === "QuotaExceededError" ? "quota" : "storage");
+        const gentle = slowMode();
+        if (network && gentle && offline()) {
+          report("waiting","offline");
+        } else if (network && active.attempts < (gentle ? 4 : hidden ? 0 : 2)) {
+          const delay = gentle ? 2000 * 2 ** active.attempts : 3000 * (active.attempts+1);
+          active.attempts++;
+          active.retryAt = Date.now()+delay;
+          report("waiting",gentle?"retry-network":undefined);
+          // Hidden full-episode queues don't receive foreground control ticks.
+          if (gentle) {
+            if (alarm != null) clearTimeout(alarm);
+            alarm=setTimeout(()=>{ alarm=null; if (active===job) resume(); },delay+5);
+          }
+        } else report("failed",network || error.message==="response" ? "network" :
+          error.name==="QuotaExceededError" ? "quota" : "storage");
       }).finally(() => {
         if (controller === running) controller = null;
       });
     }
+    window.addEventListener("offline", () => {
+      if (!slowMode() || !job || !["loading","waiting"].includes(job.state)) return;
+      const wasAllowed = canRun;
+      pause();
+      canRun = wasAllowed;
+      report("waiting","offline");
+    });
+    window.addEventListener("online", () => {
+      if (job?.state !== "waiting" || job.reason !== "offline") return;
+      job.retryAt = 0;
+      if (hidden) resume(); else control();
+    });
 
     function observe(sample, config, options, episode, activation) {
       // HLS may request the first segment synchronously while parsing the manifest.
@@ -211,5 +267,5 @@
     return { observe, pause };
   }
 
-  globalThis.YummyEpisodeCache = Object.freeze({ create, PlaylistLoader, remember });
+  globalThis.YummyEpisodeCache = Object.freeze({ create, PlaylistLoader, remember, patientOptions });
 })();

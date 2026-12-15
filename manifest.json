@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Yummy Buffer Universal",
-  "version": "3.0.0",
+  "version": "3.0.2",
   "options_ui": {
     "page": "popup.html",
     "open_in_tab": false
@@ -148,7 +148,7 @@
       ],
       "js": [
         "anime-list.js",
-        "anime-title.js",
+        "title-bridge.js",
         "site-title.js"
       ],
       "run_at": "document_idle"
@@ -210,7 +210,7 @@
       ],
       "run_at": "document_idle",
       "js": [
-        "anime-title.js"
+        "title-bridge.js"
       ]
     }
   ]

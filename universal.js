@@ -10,7 +10,7 @@
   const mainOff = () => document.dispatchEvent(new Event("yb-universal-off"));
   if (!valid(here) || (once && top !== self) || (top !== self && !ancestors.length)) return mainOff();
   const allowed = list => [here,...ancestors].every(h => list.includes(h));
-  const defaults = {showCounter:true,showTimeline:true,autoHideCounter:true,compactMode:false,
+  const defaults = {slowNetwork:true,cacheLimitMiB:2048,showCounter:true,showTimeline:true,autoHideCounter:true,compactMode:false,
     cacheFullEpisode:true,prefetchNext:true,recoverVideo:true,"yb3:remember":true,[key]:[]};
   const life = new AbortController();
   const on = (el,type,fn) => el.addEventListener(type,fn,{capture:true,signal:life.signal});
@@ -165,7 +165,7 @@
     save(s,true).catch(()=>{});
     state=null;s.life.abort();cancelNext(s);
     if (s.frame!=null) v.cancelVideoFrameCallback(s.frame);
-    delete v.dataset.ybMain;delete v.dataset.ybDisk;delete v.dataset.ybRun;delete v.dataset.ybNext;
+    delete v.dataset.ybMain;delete v.dataset.ybDisk;delete v.dataset.ybRun;delete v.dataset.ybNext;delete v.dataset.ybCacheMiB;delete v.dataset.ybSlow;
     if (s.changed && v.getAttribute("preload")==="auto") {
       if (s.preload==null) v.removeAttribute("preload"); else v.setAttribute("preload",s.preload);
     }
@@ -205,6 +205,7 @@
   function prepareNext(s,ready,disk) {
     const url=successor(s,disk);
     if (document.hidden) return cancelNext(s);
+    if (options.slowNetwork && (navigator.onLine===false || !ready || s.v.seeking || s.v.readyState<3)) return cancelNext(s);
     if (!url || s.next || !ready || s.v.seeking || s.v.readyState<3 || s.v.paused || s.v.ended) return;
     s.next=document.createElement("video");
     s.next.muted=true;s.next.preload="auto";s.next.src=url.href;
@@ -215,6 +216,8 @@
       "cache-full":"бракує місця",quota:"квота браузера",network:"помилка мережі",storage:"помилка сховища",
       unsupported:"плейлист не підтримується"
     }[d.ybNextReason] || "помилка");
+    if (d.ybNextReason==="offline") return "Наступна · чекаю на мережу";
+    if (d.ybNextReason==="retrying") return "Наступна · повторюю запит";
     if (d.ybNextState==="ready") return "Наступна ✓";
     if (d.ybNextTarget>0) return "Наступна " + Math.floor(100*d.ybNextSeconds/d.ybNextTarget)+"%";
     if (s.next) return "Наступна · "+(s.next.error?"недоступна":s.next.buffered.length?clock(s.next.buffered.end(0)):"запитано");
@@ -234,6 +237,8 @@
   function disk(d) {
     const messages={quota:"Квота браузера","cache-full":"Кеш зайнятий",network:"Помилка мережі",storage:"Сховище недоступне"};
     if (d.ybDiskState==="failed") return messages[d.ybDiskReason] || "Помилка кешу";
+    if (d.ybDiskReason==="offline") return "Кеш · чекаю на мережу";
+    if (d.ybDiskReason==="retrying") return "Кеш · повторюю запит";
     if (d.ybDiskState==="ready") return "У кеші ✓";
     if (d.ybDiskTarget>0) return "Кеш "+ Math.floor(100*d.ybDiskSeconds/d.ybDiskTarget)+"%";
     return "";
@@ -288,11 +293,18 @@
     }
     const disk=!session.once && options.cacheFullEpisode && !navigator.connection?.saveData && !chrome.extension.inIncognitoContext;
     const full=pos+around.ahead >= v.duration-0.2;
-    const run=disk && !document.hidden && !v.seeking && s.started && !v.ended && (around.ahead>=90 || full);
+    const gentle=options.slowNetwork !== false;
+    const run=disk && !document.hidden && !v.seeking && s.started && !v.ended &&
+      (!gentle || navigator.onLine !== false) && (around.ahead>=(gentle ? 150 : 90) || full);
     const data=v.dataset;
+    if (data.ybSlow!==(gentle?"on":"off")) data.ybSlow=gentle?"on":"off";
+    if (disk) {
+      const mib=[512,1024,2048,4096,8192].includes(options.cacheLimitMiB)?options.cacheLimitMiB:2048;
+      if (data.ybCacheMiB!==String(mib)) data.ybCacheMiB=String(mib);
+    } else delete data.ybCacheMiB;
     if (data.ybDisk!==(disk?"on":"off")) data.ybDisk=disk?"on":"off";
     if (data.ybRun!==(run?"1":"0")) data.ybRun=run?"1":"0";
-    prepareNext(s,(full || around.ahead>=240) && (!data.ybDiskTarget || data.ybDiskState==="ready"),disk);
+    prepareNext(s,(full || around.ahead>=(gentle ? 420 : 240)) && (!data.ybDiskTarget || data.ybDiskState==="ready"),disk);
     if (options.recoverVideo && !v.ended && v.playbackRate===1) {
       const target=s.watch.check({now:performance.now(),position:pos,duration:v.duration,paused:v.paused,
         seeking:v.seeking,visible:!document.hidden,readyState:v.readyState,ranges:buffered});

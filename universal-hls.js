@@ -5,7 +5,12 @@ function ybStartHlsV3() {
   const token = Symbol.for("yb.universal.hls.v3");
   if (window[token] || location.protocol !== "https:" || location.port) return;
   window[token] = true;
-  const MAX_BYTES = 1024 * 1024 * 1024, MAX_SEGMENT = 24 * 1024 * 1024;
+  const MAX_SEGMENT = 24 * 1024 * 1024;
+  function cacheLimit(video) {
+    const value=video.dataset.ybCacheMiB;
+    const mib=["512","1024","2048","4096","8192"].includes(value)?Number(value):2048;
+    return mib * 1024 * 1024;
+  }
   const limits = { maxBufferLength:600, maxMaxBufferLength:600, backBufferLength:600, maxBufferSize:200000000 };
   const known = new WeakMap(), patched = new Map(), protectedVideo = new WeakSet();
   const attrs = ["ybDiskState","ybDiskSeconds","ybDiskTarget","ybDiskReason","ybCacheHits"];
@@ -82,23 +87,26 @@ function ybStartHlsV3() {
       let reason, foreignBytes=0;
       usage.onsuccess=()=>{
         if(exists.result!==undefined || !valid(job)) return;
+        // Changing the preference never deletes existing entries on its own.
+        // Apply the new cap only when a new fragment actually needs space.
+        const limit=cacheLimit(job.session.video);
         let bytes=Number(usage.result)||0;
         const save=()=>{
           content.put(data,item.key);
           meta.put({time:Date.now(),size:data.byteLength,id:job.id},item.key);
           state.put(bytes+data.byteLength,"bytes");
         };
-        if(bytes+data.byteLength<=MAX_BYTES) return save();
+        if(bytes+data.byteLength<=limit) return save();
         const cursor=meta.index("time").openCursor();
         cursor.onsuccess=()=>{
           const row=cursor.result;
           if(!valid(job)){tx.abort();return;}
           if(!row){
             reason=new Error("cache-full");
-            // Only wait for other tabs if releasing them would create room.
-            // Retain a single fragment, never redownload it in a retry loop.
-            if(foreignBytes && bytes-foreignBytes+data.byteLength<=MAX_BYTES)
-              reason.pending={blocked,item,data};
+            // Keep one fragment for a larger limit or manual retry. Poll
+            // locks only if other tabs releasing theirs would create room.
+            const waitForRelease=foreignBytes && bytes-foreignBytes+data.byteLength<=limit;
+            reason.pending={blocked:waitForRelease?blocked:null,item,data,limit};
             tx.abort();return;
           }
           if(!pinned.has(row.value.id)) {
@@ -109,7 +117,7 @@ function ybStartHlsV3() {
             foreignBytes+=row.value.size;
             blocked.add(row.value.id);
           }
-          if(bytes+data.byteLength>MAX_BYTES)row.continue();
+          if(bytes+data.byteLength>limit)row.continue();
           else save();
         };
       };
@@ -120,6 +128,7 @@ function ybStartHlsV3() {
   function publish(job,state,reason="") {
     if (!valid(job)) return;
     job.state=state;
+    job.reason=reason;
     const data=job.session.video.dataset;
     const key=job.next?"ybNext":"ybDisk";
     data[key+"Target"]=String(job.duration||0);
@@ -127,9 +136,45 @@ function ybStartHlsV3() {
     data[key+"Reason"]=reason;
     data[key+"State"]=state;
   }
+  const slow = s => s.video.dataset.ybSlow==="on";
+  const backoff = [1000,2000,4000];
+
+  // Keep the player's retry rules, level and global settings intact. Only the
+  // detached background transfers use our bounded, interruptible retry queue.
+  function slowOptions(options,background) {
+    const floor=background?120000:60000;
+    const copy={...options,timeout:Math.max(options.timeout||0,floor)};
+    if(options.loadPolicy){
+      const p=options.loadPolicy;
+      copy.loadPolicy={...p,
+        maxTimeToFirstByteMs:Math.max(p.maxTimeToFirstByteMs||0,background?30000:20000),
+        maxLoadTimeMs:Math.max(p.maxLoadTimeMs||0,floor)};
+      if(background)Object.assign(copy.loadPolicy,{errorRetry:null,timeoutRetry:null});
+    }
+    if(background)copy.maxRetry=0;
+    return copy;
+  }
+  function transferError(response,details,timeout=false) {
+    const status=Number(response?.code||details?.status||0);
+    const error=new Error("network");
+    // Unknown failures (including CORS denials) and client errors are final.
+    error.transient=!(status>=400 && status<500) &&
+      (timeout || (status>=500 && status<600) || (!status && navigator.onLine===false));
+    return error;
+  }
   function fail(job,error) {
     if (!valid(job)) return;
     pause(job);
+    if(error?.transient && slow(job.session)){
+      if(navigator.onLine===false)return publish(job,"waiting","offline");
+      const attempt=job.retries||0;
+      if(attempt<backoff.length){
+        job.retries=attempt+1;
+        job.retryAt=performance.now()+backoff[attempt];
+        return publish(job,"waiting","retrying");
+      }
+    }
+    job.retryAt=0;
     job.pending=error?.pending;
     job.pollAt=performance.now()+1800;
     const reason=error?.name==="QuotaExceededError"?"quota":
@@ -216,7 +261,7 @@ function ybStartHlsV3() {
     job.seconds+=item.duration;
     job.count++;
     if (job.count===job.items.length) publish(job,"ready");
-    else if(job.state!=="failed")publish(job,job.state);
+    else if(job.state!=="failed")publish(job,job.state,job.reason);
   }
   async function prepare(job) {
     const s=job.session;
@@ -232,7 +277,7 @@ function ybStartHlsV3() {
     for(let i=0;i<saved.length;i++) if(saved[i])mark(job,job.items[i]);
     job.prepared=true;
   }
-  // Use the player's own fragment transport and retry policy. Never append
+  // Use the player's own fragment transport. Never append
   // prefetched bytes to MSE; the player itself chooses which bytes to append.
   function download(job,item,signal) {
     const s=job.session, config=s.config, loader=new config.loader(config);
@@ -243,19 +288,20 @@ function ybStartHlsV3() {
       const failed=()=>reject(new Error("network"));
       abort=()=>{try{loader.abort();}finally{failed();}};
       signal.addEventListener("abort",abort,{once:true});
-      loader.load({...item.context,headers:{}},settings,{
+      loader.load({...item.context,headers:{}},slow(s)?slowOptions(settings,true):settings,{
         onSuccess(response,stats,context,details) {
           if(!cacheable(details) || (job.next && response?.url!==item.context.url) ||
              !acceptable(item,response?.data))failed();
           else resolve(response.data);
         },
-        onError:failed,onTimeout:failed,onAbort:failed
+        onError:(error,ctx,details)=>reject(transferError(error,details)),
+        onTimeout:(stats,ctx,details)=>reject(transferError(null,details,true)),onAbort:failed
       });
     }).finally(()=>{signal.removeEventListener("abort",abort);loader.destroy();});
   }
   function idle(s) {
     const v=s.video;
-    return !document.hidden && !s.busy && !v.seeking && !v.ended && !v.error && v.readyState>=2 &&
+    return !(slow(s) && navigator.onLine===false) && !document.hidden && !s.busy && !v.seeking && !v.ended && !v.error && v.readyState>=2 &&
       v.dataset.ybRun==="1" && performance.now()-s.last>400;
   }
   async function fill(job) {
@@ -267,6 +313,7 @@ function ybStartHlsV3() {
         if(!valid(job) || task.signal.aborted || !idle(s))return;
         const data=job.pending?.item===item ? job.pending.data : await download(job,item,task.signal);
         if(!valid(job) || task.signal.aborted)return;
+        job.retries=0;
         await write(job,item,data);
         if(job.pending?.item===item)job.pending=null;
         mark(job,item);
@@ -329,7 +376,7 @@ function ybStartHlsV3() {
           };
           for(const name of ["onAbort","onError","onTimeout"])if(callbacks[name])
             forwarded[name]=(...args)=>{done();callbacks[name](...args);};
-          try{this.delegate.load(context,options,forwarded);}
+          try{this.delegate.load(context,valid(job) && slow(s)?slowOptions(options,false):options,forwarded);}
           catch(e){done();throw e;}
         };
         if(!item.key || (job.prepared && !item.done))return network();
@@ -487,16 +534,20 @@ function ybStartHlsV3() {
           load(ctx,opts,cb) {
             if(requested || ctx.type!=="manifest" || ctx.url!==job.url || !valid(job))return reject(unsupported);
             requested=true;
-            super.load(ctx,opts,{...cb,onSuccess(response,stats,context,details,...args){
-              if(!valid(job) || task.signal.aborted || response.url!==job.url ||
-                 !cacheable(details) || !plainPlaylist(response.data))return reject(unsupported);
-              cb.onSuccess(response,stats,context,details,...args);
-            }});
+            super.load(ctx,slow(s)?slowOptions(opts,true):opts,{...cb,
+              onError:(error,ctx,details)=>reject(transferError(error,details)),
+              onTimeout:(stats,ctx,details)=>reject(transferError(null,details,true)),
+              onSuccess(response,stats,context,details,...args){
+                if(!valid(job) || task.signal.aborted || response.url!==job.url ||
+                   !cacheable(details) || !plainPlaylist(response.data))return reject(unsupported);
+                cb.onSuccess(response,stats,context,details,...args);
+              }
+            });
           }
         }
         parser=new Hls({autoStartLoad:false,enableWorker:false,enableInterstitialPlayback:false,
           startFragPrefetch:false,enableWebVTT:false,pLoader:OnePlaylist});
-        timer=setTimeout(()=>reject(network),15000);
+        timer=setTimeout(()=>reject(transferError(null,null,true)),slow(s)?125000:15000);
         task.signal.addEventListener("abort",()=>reject(network),{once:true});
         parser.on(Hls.Events.ERROR,()=>reject(network));
         parser.on(Hls.Events.MANIFEST_LOADED,(_,data)=>{
@@ -516,6 +567,7 @@ function ybStartHlsV3() {
         parser.loadSource(job.url);
       });
       if(task.signal.aborted || !valid(job))return;
+      job.retries=0;
       Object.assign(job,media);
       publish(job,"waiting");
       await prepare(job);
@@ -537,8 +589,25 @@ function ybStartHlsV3() {
     }catch(_){}
   }
   function drive(job) {
+    // The same scheduler drives first attempts and retries. No delayed
+    // callbacks can restart a cancelled job or compete with active playback.
+    if(job.state==="ready"){job.retryAt=0;return;}
+    if(job.retryAt && !slow(job.session))return fail(job,new Error("network"));
+    if(slow(job.session) && navigator.onLine===false){
+      pause(job);
+      if(job.state==="waiting" && job.reason!=="offline")publish(job,"waiting","offline");
+      return;
+    }
+    if(job.reason==="offline"){
+      job.retryAt=0;
+      publish(job,"waiting");
+    }
+    if(job.retryAt && performance.now()<job.retryAt)return;
+    job.retryAt=0;
+    if(job.state==="failed" && job.pending && cacheLimit(job.session.video)>job.pending.limit)
+      publish(job,"waiting");
     if(!idle(job.session)){pause(job);return;}
-    if(job.state==="failed" && job.pending && performance.now()>=job.pollAt)checkSpace(job);
+    if(job.state==="failed" && job.pending?.blocked && performance.now()>=job.pollAt)checkSpace(job);
     if(job.task || job.starting || job.state!=="waiting" || performance.now()<job.delayUntil)return;
     if(job.next && !job.items){parseNext(job).catch(e=>fail(job,e));return;}
     if(!job.prepared)return;
@@ -638,11 +707,12 @@ function ybStartHlsV3() {
     [document,"yb-universal-off",stop],[document,"yb-universal-retry",retry],
     [document,"visibilitychange",refresh],[document,"seeking",refresh],
     [document,"encrypted",protection],[document,"emptied",protection],[document,"loadedmetadata",refresh],
+    [window,"online",refresh],[window,"offline",refresh],
     [window,"pagehide",detach],[window,"pageshow",refresh]
   ];
   for(const [target,name,fn] of listeners)target.addEventListener(name,fn,true);
   const observer=new MutationObserver(refresh);
-  observer.observe(document,{subtree:true,attributes:true,attributeFilter:["data-yb-main","data-yb-disk","data-yb-run","data-yb-next"]});
+  observer.observe(document,{subtree:true,attributes:true,attributeFilter:["data-yb-main","data-yb-disk","data-yb-run","data-yb-next","data-yb-cache-mi-b","data-yb-slow"]});
   const timer=setInterval(refresh,250);
   refresh();
 }

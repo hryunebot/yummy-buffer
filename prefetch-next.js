@@ -5,6 +5,10 @@
   const STOP_RESERVE = 12;
   const PROBE_TIMEOUT = 25000;
   const STARTUP_TIMEOUT = 45000;
+  // A slow HLS fetch can run for 90 s after up to 16 s of retry backoff.
+  const SLOW_PROBE_TIMEOUT = 125000;
+  const SLOW_STARTUP_TIMEOUT = 150000;
+  const MAX_FRAGMENT_RETRIES = 4;
   const TARGET_SECONDS = 20;
   const EXTENDED_TARGET = 600;
   const EXTENDED_RESERVE = 90;
@@ -14,6 +18,7 @@
   const kodikHost = /^(?:[a-z0-9-]+\.)*(?:kodik\.info|kodik\.biz|kodikplayer\.com)$/i;
   const labels = {
     waiting: "чекаю запасу поточної серії",
+    offline: "чекаю на з’єднання",
     loading: "завантажую початок",
     partial: "початок підготовлено частково",
     retrying: "повторю підготовку",
@@ -32,7 +37,7 @@
     offset: "очікую на перші секунди серії",
   };
   const failureLabels = {
-    "cache-full": "кеш заповнений (1 ГіБ). Закрийте інші вкладки плеєра або знизьте якість",
+    "cache-full": "кеш заповнений. Збільште ліміт у меню Yummy Buffer або закрийте інші вкладки плеєра",
     "episode-limit": "досягнуто ліміту кешу для наступної серії",
     capacity: "досягнуто ліміту кешу",
     quota: "браузеру бракує місця для відеокешу",
@@ -48,6 +53,14 @@
   };
 
   let enabled = false;
+  const depth = value => Number.isInteger(value) && value >= 1 && value <= 5 ? value : 1;
+  let prefetchCount = 1;
+  let stage = 0;
+  let available = 0;
+  const completed = [];
+  let slowNetwork = true;
+  const offline = () => globalThis.navigator?.onLine === false;
+  let needPlaybackUpdate = offline();
   let compact = false;
   let nextButton;
   let indicator;
@@ -134,7 +147,11 @@
   }
 
   function publish(state) {
-    document.documentElement.dataset.ybNextState = state;
+    const data = document.documentElement.dataset;
+    const queued = enabled && candidate?.next && state !== "disk" ? candidate.episode + 1 + stage : 0;
+    data.ybNextEpisode = queued ? String(queued) : "";
+    data.ybNextCompleted = String(completed.length);
+    data.ybNextState = state;
     document.documentElement.dataset.ybNextSeconds = String(Math.floor(seconds));
     const selectors = document.querySelector("#video .selectors");
     if (selectors && selectors.nextElementSibling !== status) selectors.after(status);
@@ -145,10 +162,12 @@
       full && state === "partial" ? "завантаження призупинено" : labels[state]);
     status.hidden = !label || (compact && !exhausted);
     document.documentElement.dataset.ybNextPhase = phase;
-    const showProgress = seconds > 0 && ["partial", "loading", "ready"].includes(state);
+    const showProgress = seconds > 0 && ["partial", "loading", "ready", "offline"].includes(state);
     const detail = showProgress ? ` · ${clock(seconds)} / ${clock(target)}`
       : state === "loading" && phases[phase] ? ` (${phases[phase]})` : "";
-    const text = label ? `Наступна серія · ${label}${detail}` : "";
+    const index = full && available > 1 ? " · " + (stage + 1) + "/" + available : "";
+    const name = queued ? "Серія " + queued + index : "Наступна серія";
+    const text = label ? name + " · " + label + detail : "";
     if (state === "disk") {
       const { diskSeconds, diskTarget, diskState, diskReason } = playback;
       const failed = diskState === "failed";
@@ -182,8 +201,18 @@
     const buttons = [...video.querySelectorAll(".Yqy0 > .Y56k")];
     const selected = buttons.find(button => button.classList.contains("pQCG"));
     if (!selected || Number(selected.textContent.trim()) !== episode) return { state: "idle" };
-    const successor = buttons[buttons.indexOf(selected) + 1];
-    if (!successor || Number(successor.textContent.trim()) !== episode + 1) {
+    // Follow only consecutive choices in the active episode strip. Never
+    // manufacture missing episodes or continue into a second season strip.
+    const following = [];
+    const start = buttons.indexOf(selected);
+    for (let n = 1; n <= prefetchCount; n++) {
+      const button = buttons[start + n];
+      if (!button || button.parentElement !== selected.parentElement || button.disabled || button.hidden ||
+          button.getAttribute("aria-disabled") === "true" || button.classList.contains("pQCG") ||
+          button.textContent.trim() !== String(episode + n)) break;
+      following.push(button);
+    }
+    if (!following.length) {
       return { state: "last", candidate: { source: current.href, origin: current.origin, episode }, player: activeFrame };
     }
 
@@ -193,7 +222,10 @@
     next.searchParams.set("start_from", "0");
     next.searchParams.delete("hide_resume_button");
     next.hash = "yummy-buffer-next";
-    return { candidate: { source: current.href, origin: current.origin, episode, next: next.href }, player: activeFrame, successor };
+    const choices = [...(document.querySelectorAll?.('#video .selectors [role="combobox"]') || [])]
+      .map(input => input.parentElement?.previousElementSibling?.textContent?.trim() || "");
+    return { candidate: { source: current.href, origin: current.origin, episode, next: next.href,
+      choices: JSON.stringify(choices) }, player: activeFrame, following };
   }
 
   function stopProbe() {
@@ -203,7 +235,7 @@
     probe = null;
   }
 
-  function resetNext() {
+  function clearStage() {
     stopProbe();
     clearTimeout(retryTimer);
     retryTimer = null;
@@ -220,6 +252,38 @@
     phase = "";
   }
 
+  function pinCompleted() {
+    if (!candidate || !player?.contentWindow) return;
+    player.contentWindow.postMessage?.({ type: "yb:keep", ids: completed.map(item => item.id) }, candidate.origin);
+  }
+
+  function resetNext() {
+    clearStage();
+    stage = 0;
+    if (completed.length) {
+      completed.length = 0;
+      pinCompleted();
+    }
+  }
+
+  function chooseStage() {
+    if (completed.length > available) {
+      completed.length = available;
+      pinCompleted();
+    }
+    // A reduction may leave the requested last episode already cached.
+    const index = Math.min(completed.length, available - 1);
+    if (index === stage) return;
+    clearStage();
+    stage = index;
+    full = extended = true;
+    target = completed[index]?.seconds || 0;
+    if (target > 0) {
+      ready = completeEpisode = true;
+      seconds = target;
+    }
+  }
+
   function resetPreparation() {
     resetNext();
     lastEdge = null;
@@ -228,7 +292,28 @@
     pausedAt = null;
   }
 
+  function armProbeTimeout() {
+    const idle = slowNetwork ? SLOW_PROBE_TIMEOUT : PROBE_TIMEOUT;
+    const startup = slowNetwork ? SLOW_STARTUP_TIMEOUT : STARTUP_TIMEOUT;
+    let deadline = probe.activityAt + idle;
+    if (!probe.observed && !probe.attempt) deadline = Math.min(deadline, probe.started + startup);
+    clearTimeout(probe.timeout);
+    probe.timeout = setTimeout(failProbe, Math.max(0, deadline - Date.now()));
+  }
+
+  function setSlowNetwork(value) {
+    slowNetwork = value !== false;
+    if (probe) armProbeTimeout();
+  }
+
   function failProbe(reason, requiredBytes) {
+    // The network event can arrive just after the request fails.
+    if (offline() && (!reason || reason === "network" || reason === "media-error")) {
+      stopProbe();
+      needPlaybackUpdate = true;
+      refresh();
+      return;
+    }
     neededCacheBytes = reason === "cache-full" && Number.isSafeInteger(requiredBytes) && requiredBytes > 0
       ? requiredBytes : 0;
     failureReason = Object.hasOwn(failureLabels, reason) ? reason :
@@ -259,14 +344,19 @@
     const referrerPolicy = player.getAttribute("referrerpolicy");
     if (referrerPolicy) frame.setAttribute("referrerpolicy", referrerPolicy);
     const url = new URL(candidate.next);
-    if (full) url.hash = "yummy-buffer-next-full";
+    if (full) {
+      url.searchParams.set("episode", String(candidate.episode + 1 + stage));
+      url.hash = "yummy-buffer-next-full";
+    }
     else if (extended) url.hash = "yummy-buffer-next-extended";
     frame.src = url.href;
     phase = "";
+    const now = Date.now();
     probe = {
-      frame, origin: candidate.origin, observed: 0, phases: new Set(), started: Date.now(),
-      timeout: setTimeout(failProbe, PROBE_TIMEOUT),
+      frame, origin: candidate.origin, observed: 0, phases: new Set(), started: now,
+      activityAt: now, attempt: 0, timeout: null,
     };
+    armProbeTimeout();
     document.body.append(frame);
     if (frame.contentWindow) probeWindows.add(frame.contentWindow);
     else {
@@ -283,11 +373,10 @@
     if (event.source !== probe?.frame.contentWindow || event.origin !== probe.origin) return;
     if (event.data?.type === "yummy-buffer:probe-phase" && Object.hasOwn(phases, event.data.phase)) {
       if (!["fragment", "offset"].includes(phase) || event.data.phase === "offset") phase = event.data.phase;
-      if (!probe.phases.has(event.data.phase) && probe.observed === 0) {
+      if (!probe.phases.has(event.data.phase) && probe.observed === 0 && !probe.attempt) {
         probe.phases.add(event.data.phase);
-        const remaining = STARTUP_TIMEOUT - (Date.now() - probe.started);
-        clearTimeout(probe.timeout);
-        probe.timeout = setTimeout(failProbe, Math.max(0, Math.min(PROBE_TIMEOUT, remaining)));
+        probe.activityAt = Date.now();
+        armProbeTimeout();
       }
       publish("loading");
       return;
@@ -295,15 +384,27 @@
     const { type, status: state, seconds: loaded, targetSeconds } = event.data ?? {};
     if (type !== "yummy-buffer:next-status" || !Number.isFinite(loaded) || loaded < 0 ||
         !["ready", "loading", "partial", "failed"].includes(state)) return;
+    const expected = candidate.episode + 1 + stage;
+    if (full && event.data.episode != null && event.data.episode !== expected) return;
     const limit = full ? Infinity : extended ? EXTENDED_TARGET : TARGET_SECONDS;
     if (Number.isFinite(targetSeconds) && targetSeconds > 0 && targetSeconds <= limit) target = targetSeconds;
     // A new full probe rechecks the exact playlist on disk, including any evictions.
     seconds = Math.min(target, full ? loaded : Math.max(seconds, loaded));
     if (state === "loading") {
-      if (loaded > probe.observed) {
+      // Accept each retry at most once for the current coverage. A stalled
+      // frame sending the same heartbeat must eventually time out.
+      const { reason, attempt } = event.data;
+      const progressed = loaded > probe.observed;
+      if (progressed) {
         probe.observed = loaded;
-        clearTimeout(probe.timeout);
-        probe.timeout = setTimeout(failProbe, PROBE_TIMEOUT);
+        probe.attempt = 0;
+      }
+      const retry = slowNetwork && loaded === probe.observed && reason === "retry-network" &&
+        Number.isInteger(attempt) && attempt > probe.attempt && attempt <= MAX_FRAGMENT_RETRIES;
+      if (retry) probe.attempt = attempt;
+      if (progressed || retry) {
+        probe.activityAt = Date.now();
+        armProbeTimeout();
       }
       publish(state);
     } else if (state === "ready" && loaded > 0 && loaded + 0.05 >= target &&
@@ -314,14 +415,24 @@
       ready = true;
       completeEpisode = event.data.completeEpisode === true || target < TARGET_SECONDS;
       seconds = target;
+      const { diskId, episode } = event.data;
+      // A ready episode without a reliable cache identity may be displayed,
+      // but a farther download must never evict that nearer episode.
+      if (full && episode === expected && typeof diskId === "string" && /^[0-9a-f]{64}$/.test(diskId) &&
+          !completed.some(item => item.id === diskId)) {
+        completed.push({ id: diskId, seconds: target });
+        pinCompleted();
+      }
       refresh();
     } else failProbe(event.data.reason, event.data.requiredBytes);
   }, true);
 
   function refresh() {
     const page = readPage();
-    nextButton = page.successor;
-    if (player !== page.player || candidate?.source !== page.candidate?.source) {
+    available = page.following?.length || 0;
+    nextButton = page.following?.[0];
+    if (player !== page.player || candidate?.source !== page.candidate?.source ||
+        candidate?.choices !== page.candidate?.choices || candidate?.next !== page.candidate?.next) {
       resetPreparation();
       player = page.player;
       candidate = page.candidate;
@@ -343,6 +454,10 @@
       extended = true;
       target = 0;
     }
+    if (full) {
+      chooseStage();
+      nextButton = page.following[stage];
+    }
     const remaining = Number.isFinite(playback?.duration) && Number.isFinite(playback?.time)
       ? Math.max(0, playback.duration - playback.time) : Infinity;
     const reserve = playback?.ahead || 0;
@@ -352,11 +467,13 @@
     const idle = document.visibilityState === "visible" && playback?.confirmed && !playback.seeking && !playback.ended &&
       (playing || settledPause) && playback.networkBusy === false && playback.networkIdleMs >= NETWORK_IDLE_MS &&
       (full || Date.now() - edgeChangedAt >= NETWORK_IDLE_MS);
-    const canExtend = idle && reserve >= 1 && reserve + 1 >= Math.min(EXTENDED_RESERVE, remaining);
+    const disconnected = offline();
+    if (disconnected) needPlaybackUpdate = true;
+    const canExtend = !needPlaybackUpdate && idle && reserve >= 1 && reserve + 1 >= Math.min(EXTENDED_RESERVE, remaining);
     const pausedWithReserve = !playing && hasPlayed && playback?.confirmed && !playback.seeking &&
       !playback.ended && document.visibilityState === "visible" && playback.networkBusy === false &&
       reserve >= 1 && reserve + 1 >= Math.min(EXTENDED_RESERVE, remaining);
-    const canPrepare = playing || (pausedWithReserve && (retryOnPause || canExtend));
+    const canPrepare = !needPlaybackUpdate && (playing || (pausedWithReserve && (retryOnPause || canExtend)));
     if (ready) {
       if (extended || completeEpisode || !canExtend) {
         publish("ready");
@@ -372,6 +489,10 @@
     }
     if (probe) {
       publish("loading");
+      return;
+    }
+    if (disconnected && failures <= RETRY_DELAYS.length) {
+      publish("offline");
       return;
     }
     if (retryTimer !== null || failures > RETRY_DELAYS.length) {
@@ -410,6 +531,9 @@
     if (playback?.diskRevision !== event.data.diskRevision ||
         (full && event.data.diskState !== "ready")) resetNext();
     playback = event.data;
+    if (!offline() && playback.confirmed && !playback.seeking && !playback.ended && playback.networkBusy !== true) {
+      needPlaybackUpdate = false;
+    }
     if (playback.playing) {
       hasPlayed = true;
       pausedAt = null;
@@ -424,6 +548,14 @@
     }
     refresh();
   });
+  window.addEventListener("offline", () => {
+    // A suspended probe consumes no retry. Ignore pre-disconnect playback
+    // reports until the current player confirms that playback is still safe.
+    needPlaybackUpdate = true;
+    stopProbe();
+    refresh();
+  });
+  window.addEventListener("online", refresh);
   document.addEventListener("visibilitychange", () => {
     edgeChangedAt = Date.now();
     refresh();
@@ -435,14 +567,19 @@
       scheduled = false;
       refresh();
     }, 50);
-  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "class"] });
-  chrome.storage.local.get({ prefetchNext: true, compactMode: false }).then(({ prefetchNext, compactMode }) => {
+  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "class", "disabled", "aria-disabled"] });
+  chrome.storage.local.get({ prefetchNext: true, prefetchCount: 1, compactMode: false, slowNetwork: true }).then(settings => {
+    const { prefetchNext, compactMode } = settings;
+    setSlowNetwork(settings.slowNetwork);
+    prefetchCount = depth(settings.prefetchCount);
     enabled = prefetchNext !== false;
     compact = compactMode === true;
     refresh();
   });
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== "local" || (!changes.prefetchNext && !changes.compactMode)) return;
+    if (area !== "local" || (!changes.prefetchNext && !changes.prefetchCount && !changes.compactMode && !changes.slowNetwork)) return;
+    if (changes.prefetchCount) prefetchCount = depth(changes.prefetchCount.newValue);
+    if (changes.slowNetwork) setSlowNetwork(changes.slowNetwork.newValue);
     if (changes.prefetchNext) enabled = changes.prefetchNext.newValue !== false;
     if (changes.compactMode) compact = changes.compactMode.newValue === true;
     if (!enabled) resetPreparation();

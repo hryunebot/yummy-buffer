@@ -4,8 +4,10 @@
   const site = globalThis.YummySite;
   if (globalThis.YummyCinemaPage && !site?.inline) return;
   if (!site && ["ceramet.net","fenixplay.xyz","ashdi.vip"].includes(location.hostname)) return;
-  // Two 24-minute renditions on YummyAnime.TV exceeded the legacy 768 MiB budget.
-  const MAX_BYTES = 1024 * 1024 * 1024;
+  function cacheByteLimit() {
+    const mib = Number(document.documentElement?.dataset?.ybCacheMiB);
+    return ([512,1024,2048,4096,8192].includes(mib) ? mib : 2048) * 1024 * 1024;
+  }
   const MAX_FRAGMENT_BYTES = 24 * 1024 * 1024;
   const PREFETCH_BYTES = 24 * 1024 * 1024;
   const EXTENDED_BYTES = 128 * 1024 * 1024;
@@ -217,6 +219,9 @@
   // Shared locks expose the episodes used by other tabs, including paused ones.
   // The browser releases them when a document closes, even after a crash.
   const lockPrefix = "yummy-buffer-active:";
+  // Releasing an unfinished staging frame does not mean that another tab
+  // freed space. Exclude these transient locks from wake-up notifications.
+  const stagePrefix = "yummy-buffer-stage:";
   let releaseEpisode;
   function pinEpisode(activation) {
     if (prefetch || !navigator.locks) return;
@@ -225,7 +230,7 @@
     releaseEpisode = resolve;
     activation.then(id => {
       if (id && releaseEpisode === resolve) {
-        return navigator.locks.request(lockPrefix + id, { mode: "shared" }, () => promise);
+        return navigator.locks.request((site?.target ? stagePrefix : lockPrefix) + id, { mode: "shared" }, () => promise);
       }
     }).catch(() => {});
   }
@@ -237,12 +242,13 @@
     if (event.persisted && activeEpisode) pinEpisode(activeEpisode);
   });
 
-  async function activeEpisodes() {
+  async function activeEpisodes(includeStaging=true) {
     const ids = new Set();
     try {
       const locks = await navigator.locks.query();
       for (const { name } of [...locks.held, ...locks.pending]) {
         if (name.startsWith(lockPrefix)) ids.add(name.slice(lockPrefix.length));
+        if (includeStaging && name.startsWith(stagePrefix)) ids.add(name.slice(stagePrefix.length));
       }
     } catch (_) {
       // Without Web Locks the current player and its successor are still protected.
@@ -301,6 +307,7 @@
   async function save(key, entry, activation, nextActivation, protectedId) {
     // Playback may transfer and detach the original ArrayBuffer as soon as it receives it.
     entry.data = entry.data.slice(0);
+    const MAX_BYTES = cacheByteLimit();
     const legacyProbe = prefetch && !protectedId;
     const [id, nextId, pinned] = await Promise.all([activation, nextActivation, legacyProbe ? null : activeEpisodes()]);
     if (!id) return { reason: "storage" };
@@ -354,7 +361,7 @@
           const required = bytes + entry.data.byteLength - MAX_BYTES;
           const extra = Math.max(0, reserve - prepared);
           if (required + extra <= 0) return writeEntry();
-          reclaim(fragments, pinned, required, extra, Boolean(protectedId), freed => {
+          reclaim(fragments, pinned, required, extra, Boolean(protectedId || site?.target), freed => {
             if (freed === null) {
               reason = "cache-full";
               return;
@@ -437,19 +444,30 @@
     return result;
   }
 
-  function publishDisk({ state, seconds, target, reason, revision, requiredBytes }) {
+  function publishDisk({ state, seconds, target, reason, revision, requiredBytes, attempt }) {
     if (fullProbe) {
-      window.parent.postMessage({
-        type: "yummy-buffer:next-status", reason, requiredBytes, seconds, targetSeconds: target,
-        status: state === "unsupported" ? "failed" : state === "waiting" ? "loading" : state,
-        completeEpisode: state === "ready",
-      }, "*");
+      const message = { type:"yummy-buffer:next-status", reason, requiredBytes, attempt, seconds,
+        episode:Number(new URL(location.href).searchParams.get("episode")), targetSeconds:target,
+        status:state==="unsupported"?"failed":state==="waiting"?"loading":state,
+        completeEpisode:state==="ready" };
+      if (state==="ready" && activeEpisode) {
+        const activation=activeEpisode;
+        activation.then(id=>{
+          if(isCurrentActivation(activation)) window.parent.postMessage({...message,diskId:id},parentSite);
+        }).catch(()=>{});
+      } else window.parent.postMessage(message,parentSite);
       return;
     }
     const root = document.documentElement;
     if (!root) return;
+    if (site?.target && state==="ready" && activeEpisode) {
+      const activation=activeEpisode;
+      activation.then(id=>{
+        if(isCurrentActivation(activation) && root.dataset.ybDiskState==="ready") root.dataset.ybDiskId=id;
+      }).catch(()=>{});
+    } else if (site?.target) delete root.dataset.ybDiskId;
     Object.assign(root.dataset, { ybDiskUrl: location.href, ybDiskState: state, ybDiskTarget: String(target), ybDiskSeconds: String(seconds),
-      ybDiskReason: reason || "", ybDiskRevision: String(revision) });
+      ybDiskReason: reason || "", ybDiskAttempt:String(attempt||0), ybDiskRevision: String(revision) });
   }
 
   const parentSite = location.ancestorOrigins?.[0] || URL.parse(document.referrer)?.origin;
@@ -458,35 +476,82 @@
     globalThis.YummyEpisodeCache?.create({ hidden: fullProbe, inventory, write: writeBackground, publish: publishDisk,
       current: isCurrentActivation, maxBytes: MAX_FRAGMENT_BYTES });
 
+  // Retain episodes already completed by the queue while the selected
+  // title is active. Only the matching embedding page may send these IDs.
+  const kept = new Map();
+  function keepEpisodes(ids) {
+    const eligible = new Set(ids);
+    for (const [id,release] of kept) {
+      if (!eligible.has(id)) { release(); kept.delete(id); }
+    }
+    if (!navigator.locks?.request) return;
+    for (const id of eligible) {
+      if (kept.has(id)) continue;
+      const {promise, resolve} = Promise.withResolvers();
+      kept.set(id,resolve);
+      navigator.locks.request(lockPrefix + id,{mode:"shared"},()=>promise).catch(()=>{
+        if (kept.get(id)===resolve) kept.delete(id);
+      });
+    }
+  }
+  if (diskQueue && !prefetch && !site?.target && !site?.inline && window.top!==window) {
+    const owner = site?.topOrigin || parentSite;
+    const source = site ? window.top : window.parent;
+    window.addEventListener("message", event => {
+      if (event.source !== source || event.origin !== owner || event.data?.type !== "yb:keep") return;
+      const ids = event.data.ids;
+      if (!Array.isArray(ids) || ids.length>5 ||
+          !ids.every(id=>typeof id==="string" && /^[a-f0-9]{64}$/.test(id))) return;
+      keepEpisodes(ids);
+    });
+    window.addEventListener("pagehide",()=>keepEpisodes([]));
+  }
+
+  // A limit change only affects subsequent writes. It never clears storage.
+  // Wake both the current and the staged episode after gaining capacity.
+  let revision = 0;
+  function roomAvailable() {
+    const data = document.documentElement.dataset;
+    data.ybRoomRevision = String(++revision);
+    if (data.ybDiskState === "failed" && data.ybDiskReason === "cache-full") {
+      document.dispatchEvent(new Event("yb-disk-retry"));
+    }
+    notifyForeground("yummy-buffer:cache-released");
+  }
+  if (diskQueue && !prefetch && !site?.target) {
+    let previousLimit = cacheByteLimit();
+    document.addEventListener("yb-cache-budget", () => {
+      const limit = cacheByteLimit();
+      const larger = limit > previousLimit;
+      previousLimit = limit;
+      if (larger) roomAvailable();
+    });
+  }
+
   // Closing another tab makes its previously pinned episode reclaimable even
   // when no new network write arrives to emit a cache-room notification.
   if (diskQueue && !prefetch && !site?.target && navigator.locks?.query) {
-    let previous, revision=0;
+    let previous;
     setInterval(async () => {
       if (!activeEpisode || document.hidden) return;
       try {
         const own = await activeEpisode;
-        const held = await activeEpisodes();
+        const held = await activeEpisodes(false);
         held.delete(own);
         const released = previous && [...previous].some(id=>!held.has(id));
         previous = held;
-        if (!released) return;
-        const data = document.documentElement.dataset;
-        data.ybRoomRevision = String(++revision);
-        if (data.ybDiskState === "failed" && data.ybDiskReason === "cache-full") {
-          document.dispatchEvent(new Event("yb-disk-retry"));
-        }
-        notifyForeground("yummy-buffer:cache-released");
+        if (released) roomAvailable();
       } catch (_) {}
     },5000);
   }
 
   function resetSite() {
+    keepEpisodes([]);
     diskQueue?.pause();
     activeEpisode = null;
     episode = undefined;
     const data = document.documentElement?.dataset;
-    if (data) for (const k of ["ybDiskState","ybDiskSeconds","ybDiskTarget","ybDiskUrl","ybCacheRanges","ybCacheRangesUrl"]) delete data[k];
+    if (data) for (const k of ["ybDiskState","ybDiskId","ybDiskSeconds","ybDiskTarget","ybDiskUrl","ybCacheRanges","ybCacheRangesUrl"]) delete data[k];
   }
   if (site) document.addEventListener("yb-player-reset",resetSite);
 
@@ -613,7 +678,8 @@
           },
         };
         try {
-          this.delegate.load(context, config, delegateCallbacks);
+          const options = key && type==="main" ? globalThis.YummyEpisodeCache?.patientOptions?.(config) : null;
+          this.delegate.load(context, options || config, delegateCallbacks);
         } catch (error) {
           this.endNetwork?.();
           throw error;

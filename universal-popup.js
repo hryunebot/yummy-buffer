@@ -88,6 +88,10 @@
     const q = new URLSearchParams(location.search).get("tab");
     tab = q && /^\d+$/.test(q) ? await chrome.tabs.get(+q) : (await chrome.tabs.query({active:true,currentWindow:true}))[0];
     site = host(tab?.url);
+    if (Number.isInteger(tab?.id) && (!site || builtin(site))) {
+      const url = await globalThis.YBPopupTitle(tab.id).catch(() => null);
+      if (!site && url) site = host(url);
+    }
     await draw();
   })().catch(() => notify("Не вдалося визначити вкладку."));
 })();

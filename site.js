@@ -26,23 +26,35 @@
     Kodik: ".flowplayer video.hlsjs-engine, .flowplayer video.fp-engine",
   }[name];
   const text = s => document.querySelector(s)?.textContent?.trim().slice(0,100) || "";
+  function seriesOptions(episode) {
+    if (!Number.isSafeInteger(episode) || episode<1) return {available:0};
+    const availableOptions = new Map();
+    const selector = name==="Kodik" ? ".serial-series-box .item[data-link]" : ".episodeSelect .ultimateSelect_option";
+    for (const el of document.querySelectorAll(selector)) {
+      const n=parseInt(el.textContent,10);
+      if (!Number.isSafeInteger(n) || n<=episode || n>episode+5 ||
+          (name==="Kodik" && Number(el.dataset.link)!==n) ||
+          el.matches(".disabled,[disabled],[aria-disabled=true],[data-disabled=true]")) continue;
+      if (availableOptions.has(n)) availableOptions.set(n,null);
+      else availableOptions.set(n,el);
+    }
+    let available=0;
+    while (available<5 && availableOptions.get(episode+available+1)) available++;
+    return {next:availableOptions.get(episode+1),available};
+  }
   function selection() {
     if (name === "YummyAnime") {
       const season = parseInt(text(".seasonSelect .ultimateSelect_valueTrigger-label"),10);
       const episode = parseInt(text(".episodeSelect .ultimateSelect_valueTrigger-label"),10);
       const voice = [...document.querySelectorAll(".playlistControlWrapper .ultimateSelect_valueTrigger-label")]
         .at(2)?.textContent.trim().slice(0,100) || "";
-      const next = [...document.querySelectorAll(".episodeSelect .ultimateSelect_option")].find(
-        el => parseInt(el.textContent,10) === episode + 1 && !el.matches(".disabled,[aria-disabled=true]"));
-      return { season, episode, voice, next };
+      return { season, episode, voice, ...seriesOptions(episode) };
     }
     if (name === "Kodik") {
       const season = parseInt(text(".serial-seasons-box option:checked"),10);
       const episode = parseInt(text(".serial-series-box option:checked"),10) || Number(new URL(location.href).searchParams.get("episode"));
       const voice = text(".serial-translations-box option:checked").replace(/\s*\(\d+\s+эп.*$/, "");
-      const next = [...document.querySelectorAll(".serial-series-box .item[data-link]")].find(
-        el => Number(el.dataset.link) === episode + 1 && parseInt(el.textContent,10) === episode + 1);
-      return { season, episode, voice, next };
+      return { season, episode, voice, ...seriesOptions(episode) };
     }
     if (name === "Fenix") return { episode: Number(text("#fenix-btn-episode").match(/серія\s+(\d+)/i)?.[1]) };
     return {};
@@ -60,7 +72,7 @@
     if (episode === current.episode) return true;
     const options = name === "Kodik" ? ".serial-series-box .item[data-link]" : ".episodeSelect .ultimateSelect_option";
     const choice = [...document.querySelectorAll(options)].find(x => parseInt(x.textContent,10) === episode);
-    if (!choice || choice.matches(".disabled,[aria-disabled=true]")) return false;
+    if (!choice || choice.matches(".disabled,[disabled],[aria-disabled=true],[data-disabled=true]") || (name==="Kodik" && Number(choice.dataset.link)!==episode)) return false;
     choice.click();
     return true;
   }

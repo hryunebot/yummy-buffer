@@ -69,6 +69,12 @@
     #yb-panel label { font-size:13px; }
     #yb-panel #yb-result { color:#ffce9b; }
     #yb-add button { width:100%; }
+    #yb-current-title { margin:12px 0; border:1px solid #394355; border-radius:12px; padding:12px; background:#202634; }
+    #yb-current-title h2 { margin:0 0 4px; color:#a9bbd6; font-size:12px; }
+    #yb-current-title b { font-size:15px; display:block; overflow-wrap:anywhere; line-height:1.3; }
+    #cacheLimitMiB, #prefetchCount {width:112px;font:inherit;background:#242c3a;color:#f6f8ff;border-radius:7px;border:1px solid #647085;padding:6px 8px;cursor:pointer}
+    #cacheLimitMiB:focus-visible, #prefetchCount:focus-visible {outline:2px solid #ff9b9e;outline-offset:2px}
+    #cacheLimitNote, #prefetchHint {margin:0 0 6px;line-height:1.35}
   </style>
 </head>
 <body>
@@ -77,8 +83,12 @@
       <h1>Yummy Buffer</h1>
       <a class="library-link" href="library.html" target="_blank" rel="noopener">Мій список</a>
     </header>
+    <section id="yb-current-title" hidden aria-label="Поточний тайтл">
+      <h2>Мій список</h2>
+      <b dir="auto"></b>
+    </section>
     <section id="yb-panel" aria-label="Універсальний режим">
-      <div class="yb-title"><b>Universal</b><span>3.0</span><i id="yb-mode"></i></div>
+      <div class="yb-title"><b>Universal</b><span>3.0.2</span><i id="yb-mode"></i></div>
       <strong id="yb-host" dir="ltr"></strong>
       <div id="yb-actions"></div>
       <p id="yb-tip"></p>
@@ -103,8 +113,27 @@
     <label for="autoHideCounter">Ховати індикатор за 3 секунди <input id="autoHideCounter" type="checkbox" checked></label>
     <label for="showTimeline">Завантажені ділянки на шкалі <input id="showTimeline" type="checkbox" checked></label>
     <label for="recoverVideo">Відновлювати зображення <input id="recoverVideo" type="checkbox" checked></label>
+    <label for="slowNetwork">Нестабільний інтернет <input id="slowNetwork" type="checkbox" checked></label>
+    <p style="margin:0 0 6px">Спочатку завантажується відео, яке ви дивитесь. Після збою кешування відновлюється з паузами.</p>
     <label for="cacheFullEpisode">Зберігати серію повністю в кеші HLS <input id="cacheFullEpisode" type="checkbox" checked></label>
-    <label for="prefetchNext">Завантажувати наступну серію, якщо доступна <input id="prefetchNext" type="checkbox" checked></label>
+    <label for="prefetchNext">Готувати наступні серії <input id="prefetchNext" type="checkbox" checked></label>
+    <label for="prefetchCount">Серій наперед
+      <select id="prefetchCount" aria-describedby="prefetchHint" disabled>
+        <option value="1" selected>1 серія</option><option value="2">2 серії</option>
+        <option value="3">3 серії</option><option value="4">4 серії</option><option value="5">5 серій</option>
+      </select>
+    </label>
+    <p id="prefetchHint"></p>
+    <label for="cacheLimitMiB">Ліміт кешу на диску
+      <select id="cacheLimitMiB" aria-describedby="cacheLimitNote" disabled>
+        <option value="512">512 МіБ</option>
+        <option value="1024">1 ГіБ</option>
+        <option value="2048" selected>2 ГіБ</option>
+        <option value="4096">4 ГіБ</option>
+        <option value="8192">8 ГіБ</option>
+      </select>
+    </label>
+    <p id="cacheLimitNote" role="status">Окремо для кожного сховища плеєра. Браузер може надати менше місця.</p>
     <p id="shortcuts"><kbd>Alt + Z</kbd> — скасувати останнє перемотування</p>
     <p id="status" role="status" aria-live="polite"></p>
     <details id="backups">
@@ -146,6 +175,7 @@
   <script src="popup.js"></script>
   <script src="anime-list.js"></script>
   <script src="anime-settings.js"></script>
+  <script src="anime-title.js"></script>
   <script src="universal-common.js"></script>
   <script src="universal-popup.js"></script>
 </body>
