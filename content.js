@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const site = globalThis.YummySite;
   const seen = new WeakSet();
   const videos = new Set();
   const bufferRanges = globalThis.YummyBufferRanges;
@@ -7,11 +8,17 @@
   const players = globalThis.YummyPlayers;
   const external = players?.externalProvider(location.href);
   const externalParent = external && players.playerParentOrigin();
+
+
   if (players && (!external || !externalParent)) return;
-  const preferences = { showCounter: true, showTimeline: true, recoverVideo: true };
+  const preferences = { showCounter: true, autoHideCounter: true, showTimeline: true, recoverVideo: true,
+    cacheFullEpisode: true };
+  const COUNTER_DELAY = 3000;
   if (window === window.top && location.origin === "https://old.yummyani.me") {
     chrome.runtime.sendMessage({ type: "anime:visit" }).catch(() => {});
-    window.addEventListener("online", () => chrome.runtime.sendMessage({ type: "anime:visit" }).catch(() => {}));
+    window.addEventListener("online", () => {
+      if (chrome.runtime?.id) chrome.runtime.sendMessage({ type: "anime:visit" }).catch(() => {});
+    });
   }
   const frameWatchers = new WeakMap();
   const bufferActivity = new WeakMap();
@@ -19,16 +26,93 @@
   const parentOrigin = externalParent || URL.parse(document.referrer)?.origin;
   const hasTitleParent = window.parent !== window &&
     ["https://old.yummyani.me", "https://old.yummy-ani.me"].includes(parentOrigin) &&
-    !["#yummy-buffer-next", "#yummy-buffer-next-extended"].includes(location.hash);
+    !["#yummy-buffer-next", "#yummy-buffer-next-extended", "#yummy-buffer-next-full"].includes(location.hash);
+  const nestedCvh = external === "CVH" && parentOrigin === "https://ru.yummyani.me";
   let badge;
+  let counterUntil = 0;
+  let seekGesture;
+  let undoPoint;
   let timelineView;
   let updatePending = false;
   let lastReport = -Infinity;
+  let reportedEnd = false;
   let lastResumeId = 0;
   let resumeRequest;
   let selectedVideo;
   let externalLayer;
   const shadowRoots = new WeakSet();
+
+  let restored = false, lastSiteReport = 0, lastChoice = 0;
+  function reportSite(video, ahead, confirmed) {
+    if (!site || performance.now()-lastSiteReport < 450) return;
+    lastSiteReport=performance.now();
+    const data = document.documentElement.dataset;
+    const state = site.selection();
+    const network = networkActivity(lastSiteReport);
+    const ready = preferences.cacheFullEpisode && data.ybDiskState === "ready" && matchesPlayer(data.ybDiskUrl) &&
+      network.networkBusy === false && network.networkIdleMs > 2000 &&
+      !video.seeking && !video.error && !video.ended && video.played.length > 0 &&
+      ahead >= Math.min(30,video.duration-video.currentTime)-0.25;
+    window.top.postMessage({type:"yb:watch",player:site.name,episode:state.episode,season:state.season,
+      voice:state.voice,next:!!state.next,time:video.currentTime,duration:video.duration,started:video.played.length>0,
+      paused:video.paused,seeking:video.seeking,ended:video.ended,restored,ready,
+      room:data.ybRoomRevision,disk:diskSummary(data),failed:data.ybDiskState==="failed"},site.topOrigin);
+  }
+  if (site) {
+    window.addEventListener("message",e=>{
+      if (e.origin!==site.topOrigin || e.source!==window.top || !e.data) return;
+      const {type,episode,season,voice,time,duration}=e.data;
+      if(type==="yb:undo") return undoSeek();
+      if(type==="yb:retry") return document.dispatchEvent(new Event("yb-disk-retry"));
+      if(type!=="yb:restore" || restored || !Number.isSafeInteger(episode) || episode<1 || !Number.isFinite(time) || time<0) return;
+      const state=site.selection();
+      if((site.name==="Kodik" || site.name==="YummyAnime") && state.episode && state.episode!==episode){
+        if(Date.now()-lastChoice>3000){ lastChoice=Date.now();site.select(season,episode,voice); }
+        return;
+      }
+      const v=selectedVideo;
+      if(!v?.isConnected || v.readyState<1 || !Number.isFinite(v.duration) || !Number.isFinite(duration) ||
+         Math.abs(v.duration-duration)>2 || time>v.duration || v.seeking || Date.now()-lastChoice<1300 ||
+         (state.episode && episode!==state.episode) || (season && season!==state.season) ||
+         (voice && voice!==state.voice))return;
+      restored=true;
+      if (time && Math.abs(v.currentTime-time)>1) v.currentTime=time;
+    });
+    if(site.target){
+      // A separate, muted frame selects only an existing episode via the native UI.
+      // Never change the foreground player's selection or seek its video for prefetch.
+      let selected = false, started = false, attempts=0;
+      document.addEventListener("play",e=>{if(e.target instanceof HTMLVideoElement)e.target.muted=true;},true);
+      setInterval(()=>{
+        const state=site.selection();
+        if(site.name!=="Ashdi" && state.episode!==site.target){
+          if(!selected && state.episode && document.readyState==="complete") selected=site.select(site.season,site.target);
+          return;
+        }
+        const v=site.name==="Kodik" ? document.querySelector(".flowplayer video.hlsjs-engine") : document.querySelector(site.selector);
+        if(v)v.muted=true;
+        const root=document.documentElement;
+        if(!started && !root.dataset.ybDiskState && document.readyState==="complete"){
+          const button=site.name==="Kodik"?document.querySelector(".play_button"):
+            site.name==="YummyAnime"?document.querySelector(".vjs-big-play-button"):null;
+          if(button && (!v?.currentSrc || site.name === "YummyAnime") && button.getClientRects().length){
+            started=true;button.click();
+            if(site.name==="Kodik" && ++attempts<3)setTimeout(()=>{started=false;},3000);
+          }
+          else if(site.name==="Ashdi" && v){started=true;document.dispatchEvent(new Event("yb-stage-player"));}
+        }
+        const data=root.dataset;
+        if(!data.ybDiskState)return;
+        if(v && !v.paused && v.readyState>=1)v.pause();
+        data.ybDiskRequest="run";
+        document.dispatchEvent(new Event("yb-disk-control"));
+        window.top.postMessage({type:"yb:stage",state:data.ybDiskState,reason:data.ybDiskReason,voice:state.voice,
+          seconds:Number(data.ybDiskSeconds)},site.topOrigin);
+      },500);
+      return;
+    }
+  }
+
 
   function isFrameEpisode(episode) {
     if (external) return true;
@@ -41,10 +125,19 @@
       time: request.time, ...(external && { provider: external, frameUrl: location.href }) }, parentOrigin);
   }
 
-  if (hasTitleParent) {
+  if (hasTitleParent || nestedCvh) {
     window.addEventListener("message", event => {
       if (event.origin !== parentOrigin || event.source !== window.parent || !event.data) return;
       const { type, requestId, time, episode } = event.data;
+      if (type === "yummy-buffer:undo-seek") {
+        undoSeek();
+        return;
+      }
+      if (type === "yummy-buffer:retry-disk" && hasTitleParent && !external && isFrameEpisode(episode)) {
+        document.dispatchEvent(new Event("yb-disk-retry"));
+        return;
+      }
+      if (!hasTitleParent) return;
       if (!Number.isSafeInteger(requestId) || requestId < 1 || requestId < lastResumeId) return;
       if (external && event.data.frameUrl !== location.href) return;
       if (type === "yummy-buffer:cancel-resume") {
@@ -74,6 +167,77 @@
       update();
     });
   }
+
+  function showControls() {
+    const now = performance.now();
+    if (now >= counterUntil && preferences.showCounter) scheduleUpdate();
+    counterUntil = now + COUNTER_DELAY;
+  }
+
+  // Capture the position before a player handles input. A drag can trigger many
+  // seeking events, all of which belong to the same original pointer press.
+  function startGesture(pointerId) {
+    const video = selectedVideo;
+    if (!video?.isConnected || video.readyState < 1 || waitingMetadata.has(video)) return;
+    seekGesture = { video, time: video.currentTime, url: location.href, pointerId,
+      expires: performance.now() + (pointerId === undefined ? 700 : 60000) };
+  }
+
+  function noteUserSeek(video) {
+    const gesture = seekGesture;
+    if (gesture?.video !== video || gesture.url !== location.href || performance.now() > gesture.expires ||
+        Math.abs(gesture.time - video.currentTime) < 0.25) return;
+    undoPoint = { video, url: location.href, time: gesture.time, hintUntil: performance.now() + COUNTER_DELAY };
+    showControls();
+  }
+
+  function undoSeek() {
+    if (document.visibilityState !== "visible") return false;
+    if (external === "CVH" && !nestedCvh && !selectedVideo) {
+      const child = [...document.querySelectorAll("iframe")].find(frame =>
+        players.externalProvider(frame.src) === "CVH" && new URL(frame.src).origin === "https://player.cdnvideohub.com" &&
+        frame.getClientRects().length);
+      if (!child?.contentWindow) return false;
+      child.contentWindow.postMessage({ type: "yummy-buffer:undo-seek" }, "https://player.cdnvideohub.com");
+      return true;
+    }
+    const video = selectedVideo;
+    if (!video?.isConnected || undoPoint?.video !== video || undoPoint.url !== location.href ||
+        video.readyState < 1 || waitingMetadata.has(video)) return false;
+    seekGesture = null;
+    try {
+      video.currentTime = undoPoint.time;
+    } catch (_) { return false; }
+    undoPoint = null;
+    showControls();
+    return true;
+  }
+
+  window.addEventListener("pointermove", showControls, { passive: true, capture: true });
+  window.addEventListener("pointerdown", event => {
+    showControls();
+    if ((site || hasTitleParent || nestedCvh) && event.isTrusted && event.button === 0 && event.isPrimary) {
+      startGesture(event.pointerId);
+    }
+  }, true);
+  window.addEventListener("pointerup", event => {
+    if (seekGesture?.pointerId === event.pointerId) seekGesture.expires = performance.now() + 700;
+  }, true);
+  window.addEventListener("pointercancel", () => { seekGesture = null; }, true);
+  window.addEventListener("keydown", event => {
+    if ((!site && !hasTitleParent && !nestedCvh) || !event.isTrusted || event.defaultPrevented || event.isComposing || event.ctrlKey ||
+        event.metaKey || event.shiftKey || event.composedPath().some(node =>
+          node.isContentEditable || node.matches?.("input,textarea,select,[role=textbox]"))) return;
+    showControls();
+    if (event.altKey) {
+      if (event.code === "KeyZ" && !event.repeat && undoSeek()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
+    if (!event.repeat && /^(ArrowLeft|ArrowRight|Home|End|KeyJ|KeyL|Digit\d)$/.test(event.code)) startGesture();
+  }, true);
 
   function watchFrames(video) {
     if (typeof video.requestVideoFrameCallback !== "function") return;
@@ -107,7 +271,9 @@
     if (target === null) return;
     // Seek into buffered video to restart frame presentation.
     try {
+      seekGesture = null;
       video.currentTime = target;
+      showControls();
       record.attempts++;
       video.setAttribute("data-yb-frame-recovery-attempts", String(record.attempts));
     } catch (_) {}
@@ -116,7 +282,7 @@
   function scan(root) {
     if (!root || ![1, 9, 11].includes(root.nodeType)) return;
     const include = video => {
-      if (!external || globalThis.YummyPlayers.isPlaybackVideo(external, video)) videos.add(video);
+      if (site || !external || globalThis.YummyPlayers.isPlaybackVideo(external, video)) videos.add(video);
     };
     if (root instanceof HTMLVideoElement) include(root);
     if (root.querySelectorAll) root.querySelectorAll("video").forEach(include);
@@ -128,6 +294,12 @@
       const resetSource = () => {
         waitingMetadata.add(video);
         bufferActivity.delete(video);
+        if (selectedVideo === video) {
+          pauseDisk();
+          seekGesture = null;
+          undoPoint = null;
+          reportedEnd = false;
+        }
         const record = frameWatchers.get(video);
         if (record) {
           record.watcher.reset();
@@ -143,8 +315,12 @@
         waitingMetadata.delete(video);
         scheduleUpdate();
       });
+      video.addEventListener("seeking", () => {
+        if (selectedVideo === video) pauseDisk();
+        noteUserSeek(video);
+      });
       for (const event of ["progress", "durationchange", "seeked", "seeking",
-        "timeupdate", "playing", "pause", "waiting", "ended"]) {
+        "timeupdate", "playing", "pause", "waiting", "ended", "error", "ratechange"]) {
         video.addEventListener(event, scheduleUpdate);
       }
       scheduleUpdate();
@@ -169,6 +345,15 @@
   function format(seconds) {
     const whole = Math.max(0, Math.floor(seconds));
     return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
+  }
+
+  function finishEstimate(video) {
+    if (video.ended || !(video.playbackRate > 0)) return "";
+    const seconds = Math.ceil((video.duration - video.currentTime) / video.playbackRate);
+    if (!Number.isFinite(seconds) || seconds <= 0) return "";
+    const end = new Date(Date.now() + seconds * 1000);
+    const clock = [end.getHours(), end.getMinutes()].map(n => String(n).padStart(2, "0")).join(":");
+    return `Ще ${format(seconds)} · кінець о ${clock}`;
   }
 
   function clearTimeline() {
@@ -203,13 +388,30 @@
     externalLayer.style.left = rect.left + "px";
     externalLayer.style.top = Math.max(0, rect.top) + "px";
     externalLayer.style.width = rect.width + "px";
-    drawRanges(externalLayer, ranges, [], video.duration, true);
+    drawRanges(externalLayer, ranges, video.duration, true);
+  }
+
+  function matchesPlayer(savedUrl) {
+    if (!savedUrl) return false;
+    if (savedUrl === location.href) return true;
+    const saved = URL.parse(savedUrl);
+    if (!saved) return false;
+    const current = new URL(location.href);
+    // Match playerKey in fragment-cache.js. A bookmark or resume position can
+    // change in place while the same episode remains open.
+    for (const url of [saved, current]) {
+      url.hash = "";
+      for (const key of ["start_from", "skip_button", "hide_resume_button"]) url.searchParams.delete(key);
+      url.searchParams.sort();
+    }
+    return saved.href === current.href;
   }
 
   function syncTimeline(video, ranges) {
     const player = video.closest(".flowplayer");
     const timeline = player && player.querySelector(".fp-timeline");
     const progress = timeline?.querySelector(":scope > .fp-progress");
+    if (!progress && site) return syncExternalTimeline(video,ranges);
     if (!progress) {
       clearTimeline();
       return;
@@ -233,10 +435,17 @@
     layer.hidden = !preferences.showTimeline;
     if (!preferences.showTimeline) return;
 
+    // A verified playlist can differ from the media duration by a few frames.
+    const disk = document.documentElement.dataset;
+    if (disk.ybDiskState === "ready" && matchesPlayer(disk.ybDiskUrl) &&
+        Math.abs(Number(disk.ybDiskTarget) - video.duration) < 1) {
+      drawRanges(layer, [[0, video.duration]], video.duration, false);
+      return;
+    }
     let diskRanges = [];
     try {
       const root = document.documentElement;
-      const stored = root.getAttribute("data-yb-cache-ranges-url") === location.href
+      const stored = matchesPlayer(root.getAttribute("data-yb-cache-ranges-url"))
         ? JSON.parse(root.getAttribute("data-yb-cache-ranges")) : null;
       if (Array.isArray(stored)) {
         diskRanges = stored
@@ -245,13 +454,11 @@
           .map(([start, end]) => [start, Math.min(end, video.duration)]);
       }
     } catch (_) {}
-    drawRanges(layer, ranges, diskRanges, video.duration, false);
+    drawRanges(layer, bufferRanges.merge(ranges, diskRanges), video.duration, false);
   }
 
-  function drawRanges(layer, ranges, diskRanges, duration, highContrast) {
-    const disk = bufferRanges.percentages(diskRanges, duration);
-    const memory = bufferRanges.percentages(ranges, duration);
-    const segments = [...disk, ...memory];
+  function drawRanges(layer, ranges, duration, highContrast) {
+    const segments = bufferRanges.percentages(ranges, duration);
     while (layer.children.length > segments.length) layer.lastElementChild.remove();
     while (layer.children.length < segments.length) {
       const part = document.createElement("span");
@@ -261,39 +468,89 @@
     segments.forEach((segment, index) => {
       layer.children[index].style.left = `${segment.left}%`;
       layer.children[index].style.width = `${segment.width}%`;
-      layer.children[index].style.background = index < disk.length
-        ? "rgba(162,162,162,.20)"
-        : highContrast ? "rgba(210,235,233,.85)" : "rgba(214,214,214,.28)";
+      layer.children[index].style.background = highContrast ? "rgba(210,235,233,.85)" : "#888";
     });
     layer.setAttribute("data-ranges", ranges.map(([start, end]) => `${start.toFixed(2)}-${end.toFixed(2)}`).join(","));
   }
 
   function ensureBadge() {
-    const parent = external ? overlayParent() : document.body || document.documentElement;
+    const parent = overlayParent();
     if (!parent) return null;
     if (badge && badge.host.isConnected) {
-      if (external && badge.host.parentElement !== parent) parent.append(badge.host);
+      if (badge.host.parentElement !== parent) parent.append(badge.host);
       return badge;
     }
     const host = document.createElement("div");
     host.id = "yummy-buffer-status";
-    host.style.cssText = "position:fixed;top:8px;left:8px;z-index:2147483647;pointer-events:none";
+    host.style.cssText = "position:fixed;top:8px;left:8px;max-width:calc(100vw - 16px);z-index:2147483647;pointer-events:none";
     const shadow = host.attachShadow({ mode: "closed" });
     const label = document.createElement("button");
     label.type = "button";
     label.setAttribute("aria-expanded", "false");
-    label.style.cssText = "display:block;padding:5px 8px;border:0;border-radius:7px;background:rgba(15,18,25,.9);color:#f3f5fa;font:12px/1.4 system-ui,sans-serif;box-shadow:0 1px 6px #0005;pointer-events:auto;cursor:pointer";
+    label.style.cssText = "display:block;text-align:left;padding:5px 8px;border:0;border-radius:7px;background:rgba(15,18,25,.9);color:#f3f5fa;font:12px/1.4 system-ui,sans-serif;font-variant-numeric:tabular-nums;box-shadow:0 1px 6px #0005;pointer-events:auto;cursor:pointer";
+    const disk = document.createElement("span");
+    disk.style.cssText = "display:none;font-weight:600";
+    const summary = document.createElement("span");
+    const estimate = document.createElement("span");
+    estimate.style.cssText = "color:#d1dae9;font-size:11px";
+    label.append(disk, summary, estimate);
     const details = document.createElement("div");
     details.hidden = true;
     details.style.cssText = "margin-top:4px;padding:5px 8px;border-radius:7px;background:rgba(15,18,25,.9);color:#f3f5fa;font:12px/1.4 system-ui,sans-serif";
     label.addEventListener("click", () => {
       details.hidden = !details.hidden;
       label.setAttribute("aria-expanded", String(!details.hidden));
+      showControls();
+      scheduleUpdate();
     });
+    label.addEventListener("focus", showControls);
+    label.addEventListener("blur", showControls);
     shadow.append(label, details);
     parent.append(host);
-    badge = { host, label, details };
+    badge = { host, label, disk, summary, estimate, details };
     return badge;
+  }
+
+  function pauseDisk() {
+    const data = document.documentElement?.dataset;
+    if (!data || data.ybDiskRequest !== "run") return;
+    data.ybDiskRequest = "pause";
+    document.dispatchEvent(new Event("yb-disk-control"));
+  }
+
+  function diskActivity(video, ahead, confirmed, network) {
+    const root = document.documentElement;
+    const data = root?.dataset;
+    if (!data?.ybDiskState || data.ybDiskState === "unsupported" || !matchesPlayer(data.ybDiskUrl)) return {};
+    const started = !video.paused || video.played?.length > 0;
+    const remaining = video.duration - video.currentTime;
+    const enough = ahead >= 1 && ahead + 1 >= Math.min(580, remaining);
+    const idle = network.networkBusy === false && (enough ? network.networkIdleMs >= 800 :
+      ahead >= 90 && network.networkIdleMs >= 8000);
+    const allowed = confirmed && started && preferences.cacheFullEpisode && !document.hidden &&
+      !video.seeking && !video.ended && !video.error && (!resumeRequest || resumeRequest.applied) && idle;
+    data.ybDiskRequest = allowed ? "run" : "pause";
+    document.dispatchEvent(new Event("yb-disk-control"));
+    if (!preferences.cacheFullEpisode) return {};
+    return { diskState: data.ybDiskState, diskSeconds: Number(data.ybDiskSeconds),
+      diskTarget: Number(data.ybDiskTarget), diskReason: data.ybDiskReason, diskRevision: data.ybDiskRevision };
+  }
+
+  function diskSummary(data) {
+    const state = data?.ybDiskState;
+    const target = Number(data?.ybDiskTarget);
+    const seconds = Number(data?.ybDiskSeconds);
+    if ((external && !site) || !preferences.cacheFullEpisode || !matchesPlayer(data?.ybDiskUrl) ||
+        !Number.isFinite(target) || target <= 0 || !Number.isFinite(seconds) || seconds < 0) return "";
+    if (state === "ready") return `Уся серія на диску · ${format(target)}`;
+    const progress = `На диску ${format(seconds)} / ${format(target)}`;
+    if (state === "failed") {
+      const full = ["quota", "cache-full"].includes(data.ybDiskReason);
+      return progress + (full ? " · бракує місця" : " · збій");
+    }
+    if (state === "loading") return progress;
+    if (state === "waiting" && seconds > 0) return progress + " · пауза";
+    return "";
   }
 
   function reportPlayback(video, ahead, confirmed) {
@@ -302,6 +559,8 @@
         (!external || resumeRequest.frameUrl === location.href) &&
         video.readyState >= 1 && Number.isFinite(video.duration)) {
       try {
+        seekGesture = null;
+        undoPoint = null;
         video.currentTime = Math.min(resumeRequest.time, Math.max(0, video.duration - 1));
         resumeRequest.applied = true;
         acknowledgeResume(resumeRequest);
@@ -309,8 +568,9 @@
       } catch (_) {}
     }
     const now = performance.now();
-    if (now - lastReport < 300) return;
+    if (now - lastReport < 300 && (!video.ended || reportedEnd)) return;
     lastReport = now;
+    reportedEnd = video.ended;
     const metadata = external ? { provider: external, frameUrl: location.href } : networkActivity(now);
     window.parent.postMessage({
       type: "yummy-buffer:playback",
@@ -319,6 +579,7 @@
       seeking: video.seeking,
       episode: external ? 0 : Number(new URL(location.href).searchParams.get("episode")),
       ...metadata,
+      ...(!external && diskActivity(video, ahead, confirmed, metadata)),
       ahead,
       time: video.currentTime,
       duration: video.duration,
@@ -349,6 +610,7 @@
     const remaining = Number.isFinite(video.duration) ? video.duration - position : Infinity;
     const toEnd = ahead > 0 && ahead >= remaining - 0.5;
     const full = (confirmed && ahead >= targetSeconds - 0.5) || toEnd;
+    if (video.error) return { label: "помилка відео", full: false };
     if (!confirmed && !external) return { label: "Налаштування плеєра не підтверджено", full: false };
     if (full) return { label: toEnd && (!confirmed || remaining < targetSeconds) ? "до кінця серії" : "ціль досягнута", full };
     if (video.seeking) return { label: "перемотування", full };
@@ -364,20 +626,25 @@
       const style = getComputedStyle(v);
       return rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0 &&
         rect.left < innerWidth && rect.top < innerHeight && style.visibility === "visible" && style.opacity !== "0";
-    }) : [...videos];
+    }) : [...videos].filter(v=>!site || (v.matches(site.selector) && (!Number.isFinite(v.duration)||v.duration>45)));
     const video = candidates.sort((a, b) => {
       const area = v => v.clientWidth * v.clientHeight;
       return Number(!a.paused) - Number(!b.paused) || area(a) - area(b);
     }).pop();
+    if (selectedVideo !== video) {
+      pauseDisk();
+      selectedVideo = video;
+      seekGesture = null;
+      undoPoint = null;
+      lastReport = -Infinity;
+      reportedEnd = false;
+      counterUntil = performance.now() + COUNTER_DELAY;
+      if (video && external) video.preload = "auto";
+    }
     if (!video) {
       clearTimeline();
       if (badge) badge.host.hidden = true;
       return;
-    }
-    if (external && selectedVideo !== video) {
-      selectedVideo = video;
-      video.preload = "auto";
-      lastReport = -Infinity;
     }
     const root = document.documentElement;
     const targetSeconds = external ? Number(video.getAttribute("data-yb-hls-target")) :
@@ -387,12 +654,17 @@
       Number.isFinite(video.duration) && video.duration > 0;
     const ranges = mediaReady ? bufferRanges.read(video.buffered, video.duration) : [];
     const { ahead, behind } = bufferRanges.around(ranges, video.currentTime);
+    if (site) reportSite(video,ahead,confirmed);
     if (mediaReady) {
+      if (site) diskActivity(video,ahead,confirmed,networkActivity(performance.now()));
       reportPlayback(video, ahead, confirmed);
       recoverFrameIfNeeded(video, ranges);
       if (external) syncExternalTimeline(video, ranges);
       else syncTimeline(video, ranges);
-    } else clearTimeline();
+    } else {
+      pauseDisk();
+      clearTimeline();
+    }
     const view = ensureBadge();
     if (!view) return;
     if (external) {
@@ -400,13 +672,27 @@
       view.host.style.left = Math.max(0, rect.left) + 8 + "px";
       view.host.style.top = Math.max(0, rect.top) + 8 + "px";
     }
-    view.host.hidden = !preferences.showCounter;
-    const status = mediaReady ? bufferStatus(video, ahead, targetSeconds, confirmed)
+    const status = mediaReady || video.error ? bufferStatus(video, ahead, targetSeconds, confirmed)
       : { label: "очікує на відео", full: false };
     const cacheBytes = root.getAttribute("data-yb-cache-bytes");
     const cacheStatus = root.getAttribute("data-yb-cache-status");
+    const cacheIssue = cacheStatus === "quota" || cacheStatus === "error";
+    const diskText = mediaReady ? diskSummary(root.dataset) : "";
+    const diskFailed = diskText && root.dataset.ybDiskState === "failed";
+    const lowReserve = !status.full && ahead < 10 * (video.playbackRate || 1);
+    const needsAttention = !mediaReady || video.error || video.seeking || video.readyState < 3 ||
+      lowReserve || cacheIssue || (!external && !confirmed);
+    const now = performance.now();
+    if (needsAttention || diskFailed || video.paused || video.ended) counterUntil = now + COUNTER_DELAY;
+    const interactive = now < counterUntil || !view.details.hidden || view.label.matches?.(":focus-visible");
+    view.host.hidden = !preferences.showCounter || (preferences.autoHideCounter && !interactive);
+    if (view.host.hidden) return;
     const details = [`Позаду ${format(behind)}`];
-    if (cacheBytes !== null) details.push(`Диск ${(Number(cacheBytes) / 1048576).toFixed(1)} МіБ`);
+    view.disk.textContent = diskText;
+    view.disk.style.display = diskText ? "block" : "none";
+    view.disk.style.color = diskFailed ? "#ffc8a3" : "#87e8c1";
+    if (diskText && confirmed) details.push(`Ціль у пам’яті ${format(targetSeconds)}`);
+    if (cacheBytes !== null) details.push(`Увесь кеш ${(Number(cacheBytes) / 1048576).toFixed(1)} МіБ`);
     if (cacheStatus === "quota") details.push("Диск заповнений");
     if (cacheStatus === "error") details.push("Помилка запису кешу");
     const recoveries = frameWatchers.get(video)?.attempts;
@@ -414,8 +700,17 @@
     const preparedHits = Number(root.getAttribute("data-yb-prefetched-hits"));
     if (preparedHits > 0) details.push(`Із підготовленого кешу: ${preparedHits}`);
     const target = !external || confirmed ? ` з ${format(targetSeconds)}` : "";
-    view.label.textContent = `Запас ${format(ahead)}${target} · ${status.label}`;
-    view.label.style.color = status.full ? "#a9edbc" : "#f3f5fa";
+    const issue = cacheIssue ? (cacheStatus === "quota" ? "диск заповнений" : "помилка кешу") : status.label;
+    const reserve = external ? "Запас" : "Запас у пам’яті";
+    view.summary.textContent = `${reserve} ${format(ahead)}${diskText ? "" : target}` +
+      (!diskText || needsAttention ? " · " + issue : "");
+    view.summary.style.color = cacheIssue || video.error ? "#ffc8a3" : status.full && !diskText ? "#a9edbc" : "#f3f5fa";
+    const undoHint = undoPoint?.url === location.href ? `Alt+Z · повернутися до ${format(undoPoint.time)}` : "";
+    const showHint = undoHint && now < undoPoint.hintUntil && view.details.hidden;
+    const estimate = mediaReady && !video.error && interactive ? finishEstimate(video) : "";
+    view.estimate.textContent = showHint ? undoHint : estimate;
+    view.estimate.style.display = view.estimate.textContent ? "block" : "none";
+    if (undoHint && !showHint) details.push(undoHint);
     view.details.textContent = details.join(" · ");
   }
 
@@ -428,6 +723,7 @@
     for (const key of Object.keys(preferences)) {
       if (changes[key]) preferences[key] = changes[key].newValue !== false;
     }
+    if (!preferences.cacheFullEpisode) pauseDisk();
     scheduleUpdate();
   });
   const observation = external ? { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] } :
@@ -450,3 +746,4 @@
   }
   setInterval(update, 500);
 })();
+

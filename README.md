@@ -1,6 +1,6 @@
 # Yummy Buffer
 
-Розширення для Opera (і інших браузерів на Chromium): великий буфер плеєрів Kodik, Alloha та CVH на old.yummyani.me (і дзеркалі old.yummy-ani.me). Плеєр заздалегідь підвантажує до 10 хвилин відео вперед, у Kodik зберігає завантажені шматки серій на диску, показує справжній запас і запам'ятовує, де ви зупинилися. Плюс свій список аніме на сторінці тайтлу.
+Розширення для Opera (і інших браузерів на Chromium): великий буфер плеєрів Kodik, Alloha та CVH на old.yummyani.me (і дзеркалі old.yummy-ani.me), а з 2.2.0 — ще YummyAnime.TV, AniTube (Ashdi), AniHub (Fenix) та AnimeVost. Плеєр заздалегідь підвантажує до 10 хвилин відео вперед, у Kodik зберігає завантажені шматки серій на диску, показує справжній запас і запам'ятовує, де ви зупинилися. Плюс свій список аніме на сторінці тайтлу.
 
 Завантажити: https://reddit-tagger.reddit-tagger-server.workers.dev/yummy-buffer/
 
@@ -17,4 +17,4 @@
 
 Докладніше (українською та російською) — у `README.txt`.
 
-Неофіційне розширення, до YummyAnime, Kodik, Alloha та CVH стосунку не має.
+Неофіційне розширення, до YummyAnime, Kodik, Alloha, CVH, AniTube, AniHub та AnimeVost стосунку не має.

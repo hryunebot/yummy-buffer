@@ -6,7 +6,9 @@
   if (!title) return;
 
   if (location.origin === oldSiteMirrorOrigin) {
-    const syncOnVisit = () => chrome.runtime.sendMessage({ type: "anime:visit" }).catch(() => {});
+    const syncOnVisit = () => {
+      if (chrome.runtime?.id) chrome.runtime.sendMessage({ type: "anime:visit" }).catch(() => {});
+    };
     syncOnVisit();
     window.addEventListener("online", syncOnVisit);
   }
@@ -16,6 +18,7 @@
   const shadow = host.attachShadow({ mode: "closed" });
   shadow.innerHTML = `
     <style>
+      [hidden] { display:none !important; }
       form { --accent:#ff6666; display:flex; align-items:center; justify-content:flex-start; flex-wrap:wrap;
         gap:8px 12px; box-sizing:border-box; min-height:48px; margin:0; padding:5px 14px 5px 0;
         background:#303030; color:#ededed; border:0; border-block:2px solid var(--accent);
@@ -33,72 +36,110 @@
         font-weight:650; }
       #watched.is-watched { border-color:#47c881; background:#47c881; color:#16221b; }
       #watched:hover { filter:brightness(1.07); }
-      #undo, #remove { color:#e2d7d7; background:transparent; }
+      #undo, #remove, #fold { color:#e2d7d7; background:transparent; }
+      #fold { min-height:28px; padding:3px 8px; }
+      .collapsed { min-height:32px; border:0; padding:0; background:transparent; }
+      .collapsed :is(#watched,.fields,#remove) { display:none; }
       button:disabled, select:disabled { cursor:wait; opacity:.7; }
-      output { flex:0 0 100%; box-sizing:border-box; padding-inline-start:10px; color:#e2d7d7; font-size:13px; overflow-wrap:anywhere; }
-      output:empty { position:absolute; width:1px; height:1px; overflow:hidden; }
+      .notice { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+      .notice:not(:has(output:empty)) {
+        position:fixed; z-index:2147483647; inset:auto 16px 16px auto; max-width:calc(100vw - 32px);
+        box-sizing:border-box; padding:9px 12px; border-radius:9px; border:1px solid #565656;
+        background:#252525; color:#f6f6f6; box-shadow:0 4px 16px #0005; }
+      .notice:has(output:empty) { position:absolute; width:1px; height:1px; overflow:hidden; }
+      .notice #undo { color:#a5ebc6; border-color:#52886a; }
+      output { font-size:13px; overflow-wrap:anywhere; }
+      form:has(#reload:not([hidden])) .notice { position:static; width:auto; height:auto; background:transparent; padding:0; border:0; box-shadow:none; }
     </style>
     <form>
+      <button type="button" id="fold" hidden></button>
       <button type="button" id="watched">Подивився</button>
       <div class="fields">
-        <label>Статус <select id="state"><option value="">Оберіть статус</option></select></label>
+        <label>Статус <select id="state"><option value="" disabled>Оберіть статус</option></select></label>
         <label>Оцінка <select id="rating"><option value="">Без оцінки</option></select></label>
       </div>
-      <div class="actions">
-        <button type="submit" id="save">Зберегти</button>
-        <button type="button" id="undo" hidden>Скасувати оцінку</button>
-        <button type="button" id="remove" hidden>Прибрати зі списку</button>
+      <div class="notice">
+        <output aria-live="polite"></output>
+        <button type="button" id="undo" hidden>Скасувати</button>
       </div>
-      <output aria-live="polite"></output>
+      <div class="actions">
+        <button type="button" id="remove" hidden>Прибрати зі списку</button>
+        <button type="button" id="reload" hidden>Оновити сторінку</button>
+      </div>
     </form>`;
   const form = shadow.querySelector("form");
   const state = shadow.querySelector("#state");
   const rating = shadow.querySelector("#rating");
   const watched = shadow.querySelector("#watched");
-  const saveButton = shadow.querySelector("#save");
+  const fold = shadow.querySelector("#fold");
+  const reload = shadow.querySelector("#reload");
   const undo = shadow.querySelector("#undo");
   const output = shadow.querySelector("output");
   const remove = shadow.querySelector("#remove");
-  const controls = [state, rating, watched, saveButton, undo, remove];
+  const controls = [state, rating, watched, undo, remove];
   const recordKey = prefix + title.id;
   let record;
   let busy;
-  let undoRating;
+  let undoChange;
   let undoTimer;
   for (const [value, label] of Object.entries(labels)) state.add(new Option(label, value));
   for (let value = 1; value <= 10; value++) rating.add(new Option(String(value), String(value)));
 
   function setBusy(value) {
-    busy = value;
-    for (const control of controls) control.disabled = value;
+    busy = value || !reload.hidden;
+    for (const control of controls) control.disabled = busy;
   }
 
   function clearUndo() {
     if (undoTimer !== undefined) clearTimeout(undoTimer);
     undoTimer = undefined;
-    undoRating = undefined;
+    undoChange = undefined;
     undo.hidden = true;
   }
 
-  function showRecord(saved, resetStatus = false) {
+  function updateFold() {
+    const closed = form.classList.contains("collapsed");
+    const caption = record && !record.deleted
+      ? [labels[record.status], record.rating && record.rating + "/10"].filter(Boolean).join(" · ")
+      : "Додати до списку";
+    fold.textContent = closed ? caption + " ▾" : "Згорнути ▴";
+    fold.setAttribute("aria-expanded", String(!closed));
+  }
+
+  function compact(value) {
+    form.classList.toggle("collapsed", value);
+    fold.hidden = !value;
+    updateFold();
+  }
+  fold.addEventListener("click", () => {
+    form.classList.toggle("collapsed");
+    updateFold();
+  });
+
+  function showRecord(saved) {
     if (record?.updated && saved?.updated && record.updated > saved.updated) return;
     const present = Boolean(saved && !saved.deleted);
     const isWatched = present && saved.status === "watched";
-    // Keep a selected status as a draft while only the rating changes.
-    if (resetStatus || !present || saved.status !== record?.status || state.value === record?.status) {
-      state.value = present ? saved.status : "";
-    }
+    state.value = present ? saved.status : "";
     record = saved;
     remove.hidden = !present;
     rating.value = present ? saved.rating ?? "" : "";
     watched.classList.toggle("is-watched", isWatched);
     watched.setAttribute("aria-label", isWatched ? "Подивився (збережено)" : "Подивився");
-    if (undoRating && undoRating.updated !== saved?.updated) clearUndo();
+    if (undoChange && undoChange.expectedUpdated !== saved?.updated) clearUndo();
+    updateFold();
   }
 
   let videoBlock;
   function mount() {
+    if (title.site && identity(location.href)?.id!==title.id) {host.remove();return;}
     if (videoBlock?.isConnected && host.nextElementSibling === videoBlock) return;
+    if (title.site) {
+      if (identity(location.href)?.id!==title.id) {host.remove();return;}
+      videoBlock=document.querySelector({tv:".inner-page__player",tube:".playlist-container",hub:"h1",vost:"#kinoplayer"}[title.site]);
+      if(videoBlock)videoBlock.before(host);
+      return;
+    }
     // The tab header exists independently of the embedded player.
     const videoTab = document.querySelector('.tabs-block > .video-header [data-id="#video"]');
     videoBlock = videoTab?.closest(".tabs-block");
@@ -112,11 +153,13 @@
   setBusy(true);
   let recordChanged = false;
   chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.compactMode) compact(changes.compactMode.newValue === true);
     if (area !== "local" || !changes[recordKey]) return;
     recordChanged = true;
     showRecord(changes[recordKey].newValue);
   });
-  chrome.storage.local.get(recordKey).then(data => {
+  chrome.storage.local.get([recordKey, "compactMode"]).then(data => {
+    compact(data.compactMode === true);
     if (!recordChanged) showRecord(data[recordKey]);
   }).catch(() => {}).finally(() => setBusy(false));
   mount();
@@ -127,24 +170,59 @@
     return rating.value === "" ? null : Number(rating.value);
   }
 
-  async function write(message, success, previousRating) {
-    if (busy) return;
+  let noticeTimer;
+  function notify(text) {
+    clearTimeout(noticeTimer);
+    output.textContent = text;
+    noticeTimer = setTimeout(() => { output.textContent = ""; }, 7000);
+  }
+
+  function checkContext() {
+    if (chrome.runtime?.id) return true;
+    clearUndo();
+    clearTimeout(noticeTimer);
+    reload.hidden = false;
+    setBusy(true);
+    output.textContent = "Yummy Buffer оновлено або вимкнено. Оновіть сторінку, щоб продовжити.";
+    return false;
+  }
+  reload.addEventListener("click", () => location.reload());
+  window.addEventListener("focus", checkContext);
+  window.addEventListener("pageshow", checkContext);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) checkContext();
+  });
+
+  async function write(message, success, offerUndo = true) {
+    if (busy || !checkContext()) return false;
+    const previous = record;
     const focused = shadow.activeElement;
     clearUndo();
     setBusy(true);
     try {
-      const response = await chrome.runtime.sendMessage(message);
-      if (!response?.ok) throw new Error();
-      showRecord(response.record, message.type !== "anime:rate");
-      output.textContent = success;
-      if (previousRating !== undefined && response.record.updated === record?.updated) {
-        undoRating = { rating: previousRating, expectedRating: response.record.rating, updated: record.updated };
+      const response = await chrome.runtime.sendMessage({ ...message, expectedUpdated: previous?.updated ?? null });
+      if (!response?.ok) {
+        const latest = await chrome.storage.local.get(recordKey);
+        showRecord(latest[recordKey]);
+        notify(response?.conflict ? "Запис уже змінено. Перевірте дані й повторіть." : "Не вдалося зберегти. Спробуйте ще раз.");
+        return false;
+      }
+      showRecord(response.record);
+      if (response.record.updated !== record?.updated) return false;
+      notify(success);
+      if (offerUndo) {
+        undoChange = previous && !previous.deleted
+          ? { type: "anime:save", status: previous.status, title: previous.title, rating: previous.rating ?? null }
+          : { type: "anime:delete" };
+        undoChange.expectedUpdated = record.updated;
         undo.hidden = false;
         undoTimer = setTimeout(clearUndo, 7000);
       }
+      return true;
     } catch (_) {
-      if (message.type === "anime:rate") rating.value = record?.rating ?? "";
-      output.textContent = "Не вдалося зберегти.";
+      showRecord(record);
+      if (checkContext()) notify("Не вдалося зберегти. Спробуйте ще раз.");
+      return false;
     } finally {
       setBusy(false);
       if (focused && !focused.hidden && document.activeElement === document.body) focused.focus();
@@ -152,42 +230,51 @@
   }
 
   function save(status) {
-    if (!status) {
-      output.textContent = "Спочатку оберіть статус.";
-      return;
-    }
+    if (!status || busy) return false;
+    if (record?.status === status && selectedRating() === record.rating) return true;
     return write({
       type: "anime:save", title: titleName(), status, rating: selectedRating(),
-    }, "Збережено в браузері.");
+    }, "Збережено · " + labels[status]);
   }
 
+  state.addEventListener("change", () => save(state.value));
   rating.addEventListener("change", () => {
     if (busy) return;
     if (!record || record.deleted) {
-      output.textContent = state.value
-        ? "Натисніть «Зберегти», щоб додати оцінку."
-        : "Оберіть статус і натисніть «Зберегти».";
+      if (selectedRating() !== null) save("watching");
       return;
     }
     const previousRating = record.rating ?? null;
-    const value = selectedRating();
-    if (value === previousRating) return;
-    return write({ type: "anime:rate", rating: value, expectedRating: previousRating },
-      "Оцінку збережено.", previousRating);
+    if (selectedRating() !== previousRating) {
+      write({ type: "anime:rate", rating: selectedRating(), expectedRating: previousRating }, "Оцінку збережено.");
+    }
   });
   undo.addEventListener("click", () => {
-    if (!undoRating) return;
-    const { rating, expectedRating, updated } = undoRating;
-    return write({ type: "anime:rate", rating, expectedRating, expectedUpdated: updated },
-      "Попередню оцінку відновлено.");
+    if (undoChange && undoChange.expectedUpdated === record?.updated) {
+      write(undoChange, "Зміну скасовано.", false);
+    }
   });
   watched.addEventListener("click", () => save("watched"));
   remove.addEventListener("click", () => {
     if (!window.confirm(`Прибрати «${titleName()}» зі списку?`)) return;
-    return write({ type: "anime:delete" }, "Прибрано зі списку.");
+    write({ type: "anime:delete" }, "Прибрано зі списку.");
   });
-  form.addEventListener("submit", event => {
+  form.addEventListener("submit", event => event.preventDefault());
+
+  globalThis.YummyTitlePanel = Object.freeze({
+    markWatched: async () => save("watched"),
+    isWatched: () => record?.status === "watched" && !record.deleted,
+  });
+
+  document.addEventListener("keydown", event => {
+    if (event.code !== "KeyZ" || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+        event.repeat || event.defaultPrevented || event.target.closest?.("input,textarea,select,[contenteditable]") ||
+        shadow.activeElement) return;
+    const frame = document.querySelector('#video.active iframe[title="Видео"], #video.active iframe[title="Відео"]');
+    const url = URL.parse(frame?.src);
+    if (!frame?.contentWindow || url?.protocol !== "https:") return;
+    if (!/(^|\.)kodik(?:player\.com|\.info|\.biz)$/.test(url.hostname) && !globalThis.YummyPlayers.externalProvider(url)) return;
     event.preventDefault();
-    save(state.value);
+    frame.contentWindow.postMessage({ type: "yummy-buffer:undo-seek" }, url.origin);
   });
 })();

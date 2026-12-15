@@ -1,26 +1,39 @@
 {
   "manifest_version": 3,
   "name": "Yummy Buffer",
-  "version": "1.9.8",
+  "version": "2.2.0",
   "options_ui": {
     "page": "popup.html",
     "open_in_tab": false
   },
-  "permissions": ["storage"],
-  "optional_host_permissions": ["https://*/*"],
-  "background": { "service_worker": "anime-sync.js" },
+  "permissions": [
+    "storage"
+  ],
+  "optional_host_permissions": [
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "anime-sync.js"
+  },
   "action": {
-    "default_title": "Yummy Buffer — настройки",
+    "default_title": "Yummy Buffer — налаштування",
     "default_popup": "popup.html"
   },
-  "description": "Буфер і збереження позиції для Kodik, Alloha та CVH на Ямі.",
+  "description": "Буфер, кеш серій, список і прогрес для Ямі, YummyAnime.TV, AniTube, AniHub та AnimeVost.",
   "content_scripts": [
     {
       "matches": [
         "https://old.yummyani.me/catalog/item/*",
         "https://old.yummy-ani.me/catalog/item/*"
       ],
-      "js": ["players.js", "anime-list.js", "anime-title.js", "playback-progress.js", "prefetch-next.js"],
+      "js": [
+        "players.js",
+        "anime-list.js",
+        "anime-episodes.js",
+        "anime-title.js",
+        "playback-progress.js",
+        "prefetch-next.js"
+      ],
       "run_at": "document_idle"
     },
     {
@@ -34,6 +47,8 @@
         "https://*.kodik.biz/*"
       ],
       "js": [
+        "site.js",
+        "episode-cache.js",
         "fragment-cache.js",
         "main-world.js"
       ],
@@ -52,6 +67,36 @@
         "https://*.kodik.biz/*"
       ],
       "js": [
+        "site.js",
+        "buffer-ranges.js",
+        "frame-watchdog.js",
+        "content.js"
+      ],
+      "run_at": "document_end",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://alloha.yani.tv/*",
+        "https://ru.yummyani.me/iframeCVH.html*",
+        "https://player.cdnvideohub.com/s2/*/frame/*"
+      ],
+      "js": [
+        "players.js",
+        "external-hls.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://alloha.yani.tv/*",
+        "https://ru.yummyani.me/iframeCVH.html*",
+        "https://player.cdnvideohub.com/s2/*/frame/*"
+      ],
+      "js": [
+        "players.js",
         "buffer-ranges.js",
         "frame-watchdog.js",
         "content.js"
@@ -60,17 +105,51 @@
       "all_frames": true
     },
     {
-      "matches": ["https://alloha.yani.tv/*", "https://ru.yummyani.me/iframeCVH.html*", "https://player.cdnvideohub.com/s2/*/frame/*"],
-      "js": ["players.js", "external-hls.js"],
+      "matches": [
+        "https://ceramet.net/bil/*",
+        "https://ashdi.vip/vod/*",
+        "https://fenixplay.xyz/embed/*"
+      ],
+      "js": [
+        "site.js",
+        "episode-cache.js",
+        "fragment-cache.js",
+        "site-hls.js"
+      ],
       "world": "MAIN",
       "run_at": "document_start",
       "all_frames": true
     },
     {
-      "matches": ["https://alloha.yani.tv/*", "https://ru.yummyani.me/iframeCVH.html*", "https://player.cdnvideohub.com/s2/*/frame/*"],
-      "js": ["players.js", "buffer-ranges.js", "frame-watchdog.js", "content.js"],
-      "run_at": "document_start",
+      "matches": [
+        "https://ceramet.net/bil/*",
+        "https://ashdi.vip/vod/*",
+        "https://fenixplay.xyz/embed/*",
+        "https://animevost.org/frame5.php*"
+      ],
+      "js": [
+        "site.js",
+        "players.js",
+        "buffer-ranges.js",
+        "frame-watchdog.js",
+        "content.js"
+      ],
+      "run_at": "document_end",
       "all_frames": true
+    },
+    {
+      "matches": [
+        "https://yummyanime.tv/*-*.html*",
+        "https://anitube.in.ua/*-*.html*",
+        "https://anihub.in.ua/anime/*",
+        "https://animevost.org/tip/*"
+      ],
+      "js": [
+        "anime-list.js",
+        "anime-title.js",
+        "site-title.js"
+      ],
+      "run_at": "document_idle"
     }
   ]
 }

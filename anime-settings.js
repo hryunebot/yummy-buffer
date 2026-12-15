@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const { entries, labels, prefix, destination, defaultServer, isWriteKey, scopeOf } = globalThis.YummyAnimeList;
+  const { entries, labels, prefix, destination, defaultServer, isWriteKey, scopeOf, readProgress } = globalThis.YummyAnimeList;
   const form = document.querySelector("#animeSync");
   const server = document.querySelector("#animeServer");
   const key = document.querySelector("#animeKey");
@@ -17,6 +17,10 @@
   const list = document.querySelector("#animeEntries");
   const copy = document.querySelector("#copyAnime");
   const buttons = [...form.querySelectorAll("button")];
+  const backups = document.querySelector("#backups");
+  const backupList = document.querySelector("#backupList");
+  const restore = document.querySelector("#restoreBackup");
+  const backupStatus = document.querySelector("#backupStatus");
   let settings;
   let readKey;
   let exportText = "";
@@ -45,8 +49,66 @@
     copyReadKey.hidden = !readKey;
   }
 
+  function renderRecent(data) {
+    const latest = [...readProgress(data).values()].sort((a, b) => b.updated - a.updated).slice(0, 3);
+    const links = latest.map(progress => {
+      const link = document.createElement("a");
+      link.href = progress.href;
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.title = [progress.title, progress.position, progress.voice, progress.player].filter(Boolean).join(" · ");
+      const name = document.createElement("strong");
+      name.textContent = progress.title;
+      const position = document.createElement("span");
+      position.textContent = progress.position;
+      link.append(name, position);
+      return link;
+    });
+    document.querySelector("#recentLinks").replaceChildren(...links);
+    document.querySelector("#recent").hidden = !links.length;
+  }
+
+  async function readBackups() {
+    const response = await chrome.runtime.sendMessage({ type: "anime:backups" }).catch(() => null);
+    const copies = response?.copies ?? [];
+    backupList.hidden = restore.hidden = copies.length === 0;
+    const formatter = new Intl.DateTimeFormat("uk-UA", { dateStyle: "short", timeStyle: "medium" });
+    const options = copies.map(item => {
+      const label = formatter.format(item.created) + " · тайтлів " + item.count + (item.current ? " · поточна" : "");
+      const option = new Option(label, String(item.id));
+      option.disabled = item.current;
+      return option;
+    });
+    backupList.replaceChildren(...options);
+    restore.hidden = !copies.some(item => !item.current);
+    backupList.selectedIndex = restore.hidden ? 0 : options.findIndex(option => !option.disabled);
+    if (!response?.ok) backupStatus.textContent = "Не вдалося відкрити резервні копії.";
+    else if (!copies.length) backupStatus.textContent = "Копія з’явиться, коли у списку будуть тайтли.";
+    else backupStatus.textContent = "";
+  }
+  backups.addEventListener("toggle", () => {
+    if (backups.open) readBackups();
+  });
+  restore.addEventListener("click", async () => {
+    const id = Number(backupList.value);
+    const warning = scopeOf(settings) ? " Зміни пов’язаних тайтлів буде синхронізовано." : "";
+    if (!id || !window.confirm("Відновити статуси й оцінки з вибраної копії?" + warning)) return;
+    restore.disabled = true;
+    try {
+      const result = await chrome.runtime.sendMessage({ type: "anime:restore", id, scope: scopeOf(settings) });
+      if (!result?.ok) throw new Error();
+      await readBackups();
+      backupStatus.textContent = result.count ? "Відновлено тайтлів — " + result.count : "Список уже відповідає копії.";
+    } catch (_) {
+      backupStatus.textContent = "Не вдалося відновити список. Відкрийте копії ще раз.";
+    } finally {
+      restore.disabled = false;
+    }
+  });
+
   async function render({ resetAddress = false } = {}) {
     const data = await chrome.storage.local.get(null);
+    renderRecent(data);
     settings = data["anime:sync"];
     const scope = scopeOf(settings);
     const status = data["anime:sync-status"];
@@ -194,6 +256,9 @@
 
   render({ resetAddress: true }).catch(() => {});
   chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && Object.keys(changes).some(key => key.startsWith("anime:progress:"))) {
+      chrome.storage.local.get(null).then(renderRecent).catch(() => {});
+    }
     if (area === "local" && Object.keys(changes).some(changed =>
       changed.startsWith(prefix) || changed.startsWith("anime:ack:") ||
       changed === "anime:sync-status" || changed === "anime:sync")) {

@@ -7,10 +7,17 @@
   const page = new URL(location.href);
   const resumeRequested = page.searchParams.get("ybResume") === "1";
   const episodeSelector = "#video .Yqy0 > .Y56k";
+  const selectors = '#video .selectors [role="combobox"]';
+  const preferenceKeys = { voice: "anime:preferredVoice", player: "anime:preferredPlayer" };
   let pending;
   let restoring = resumeRequested;
+  let switchingPlayer = false;
   let attempt = 0;
   let bookmark;
+  let position;
+  let choice;
+  let finishedEpisode;
+  let finishPanel;
   let recoveryPanel;
   let responseTimer;
   let lastWrite;
@@ -47,7 +54,7 @@
   }
 
   function currentSelection() {
-    const inputs = document.querySelectorAll('#video .selectors [role="combobox"]');
+    const inputs = document.querySelectorAll(selectors);
     return {
       voice: selectionLabel(inputs[0]?.parentElement?.previousElementSibling),
       player: selectionLabel(inputs[1]?.parentElement?.previousElementSibling),
@@ -78,7 +85,7 @@
     if (!value) return true;
     const field = index === 0 ? "voice" : "player";
     if (currentSelection()[field] === value) return true;
-    const input = document.querySelectorAll('#video .selectors [role="combobox"]')[index];
+    const input = document.querySelectorAll(selectors)[index];
     const control = input?.closest('[class*="-control"]');
     if (!control || !input.id.endsWith("-input")) return false;
     const prefix = input.id.slice(0, -"-input".length);
@@ -96,6 +103,27 @@
     }
     option.click();
     return Boolean(await waitFor(() => currentSelection()[field] === value));
+  }
+
+  async function applyPreferences() {
+    const revision = attempt;
+    const saved = await chrome.storage.local.get([key, preferenceKeys.voice, preferenceKeys.player]);
+    const voice = saved[preferenceKeys.voice];
+    const player = saved[preferenceKeys.player];
+    if (saved[key] || (!voice && !player) || revision !== attempt) return;
+    const first = await waitFor(() => {
+      const selection = currentSelection();
+      return selection.episode && selection.voice && selection.player && selection;
+    });
+    if (revision !== attempt || first?.episode !== 1 || position) return;
+    const focus = document.activeElement;
+    await choose(0, voice, revision);
+    if (revision !== attempt || position) return;
+    await choose(1, player, revision);
+    if (revision === attempt && document.activeElement?.matches(selectors) && document.activeElement !== focus) {
+      document.activeElement.blur();
+      if (focus?.isConnected) focus.focus({ preventScroll: true });
+    }
   }
 
   function activePlayer() {
@@ -168,6 +196,8 @@
     pending = null;
     stopAttempt();
     restoring = false;
+    switchingPlayer = false;
+    bookmark = null;
     recoveryPanel?.remove();
     recoveryPanel = null;
     const current = new URL(location.href);
@@ -178,6 +208,7 @@
 
   function saveProgress(selection, time, throttle = false) {
     const now = Date.now();
+    position = { ...selection, time };
     if (lastWrite?.episode === selection.episode && lastWrite.voice === selection.voice &&
         lastWrite.player === selection.player && (lastWrite.time === time ||
           (throttle && now - lastWrite.updated < 5000))) return;
@@ -185,15 +216,24 @@
       id: title.id, url: title.url, title: document.querySelector("h1")?.textContent.trim() || title.id,
       ...selection, time, origin: location.origin, updated: now,
     };
+    saveLocal(key, lastWrite);
+  }
+
+  function saveLocal(name, value) {
     try {
-      chrome.storage.local.set({ [key]: lastWrite }).catch(() => {});
+      chrome.storage.local.set({ [name]: value }).catch(() => {});
     } catch (_) {
       // An already open tab can outlive the context of a reloaded extension.
     }
   }
 
-  function rememberAdvance() {
+  function selectionChanged() {
     const player = activePlayer();
+    if (choice || finishedEpisode) {
+      const selected = currentSelection();
+      if (finishedEpisode && selected.episode !== finishedEpisode) dismissFinish();
+      if (player && choice && selected.episode) applyChoice(selected);
+    }
     if (player?.provider || restoring || pending || !lastPlayback?.ending || Date.now() - lastPlayback.at > 10000) return;
     const next = lastPlayback.episode + 1;
     if (!player || player.url.origin !== lastPlayback.origin || player.url.pathname !== lastPlayback.path ||
@@ -273,14 +313,109 @@
     }
   }
 
-  window.addEventListener("click", event => {
-    if (!event.isTrusted || !event.target.closest?.(`${episodeSelector}, #video .selectors`)) return;
+  function sameSelection(a, b) {
+    return a && a.episode === b.episode && a.voice === b.voice && a.player === b.player;
+  }
+
+  function applyChoice(selected) {
+    const { field, previous, expected, at } = choice;
+    if (Date.now() - at > 5000) {
+      choice = null;
+      return;
+    }
+    const value = selected[field];
+    if (!value || (expected ? value !== expected : value === previous[field])) return;
+    choice = null;
+    saveLocal(preferenceKeys[field], value);
+    if (field !== "player" || selected.voice !== previous.voice || (restoring && !switchingPlayer)) return;
+
+    // Yami resets the episode to 1 when the viewer changes players. Keep the
+    // exact position even if the periodic disk write hasn't run yet.
+    const source = switchingPlayer ? bookmark : position;
+    if (!source || (!switchingPlayer && !sameSelection(source, previous))) {
+      if (previous.episode && previous.episode !== selected.episode) {
+        [...document.querySelectorAll(episodeSelector)].find(node => episodeNumber(node) === previous.episode)?.click();
+      }
+      return;
+    }
+    if (!switchingPlayer) saveProgress(previous, source.time);
+    bookmark = source;
+    switchingPlayer = true;
+    restoring = true;
+    restore("selected");
+  }
+
+  function onSelection(event) {
+    if (!event.isTrusted) return;
+    const target = event.target;
+    const episode = target.closest?.(episodeSelector);
+    if (!episode && !target.closest?.("#video .selectors")) return;
+    if (!restoring) attempt++; // A manual choice supersedes applying preferences.
+    const keyboard = event.type === "keydown";
+    if (keyboard && (!["Enter", "Tab", " "].includes(event.key) || target.getAttribute("aria-expanded") !== "true")) return;
+    const option = keyboard ? document.getElementById(target.getAttribute("aria-activedescendant")) :
+      target.closest?.('[id*="-option-"]');
+    const index = [...document.querySelectorAll(selectors)].findIndex(input =>
+      keyboard ? input === target : option?.id?.startsWith(input.id.replace(/-input$/, "-option-")));
+    if (!episode && index !== 0 && index !== 1) return;
+    choice = episode ? null : {
+      field: index === 0 ? "voice" : "player", previous: currentSelection(), expected: selectionLabel(option), at: Date.now(),
+    };
     lastPlayback = null;
-    if (restoring) {
+    if (switchingPlayer && (episode || index === 0)) finishResume();
+    if (restoring && !switchingPlayer) {
       stopAttempt();
       showRecovery("Оберіть озвучку та плеєр, потім натисніть кнопку відновлення.");
     }
-  }, true);
+  }
+  window.addEventListener("click", onSelection, true);
+  window.addEventListener("keydown", onSelection, true);
+
+  function dismissFinish() {
+    finishPanel?.remove();
+    finishPanel = null;
+    finishedEpisode = null;
+  }
+
+  function offerFinish(episode) {
+    if (finishedEpisode === episode) return;
+    finishedEpisode = episode;
+    const panel = globalThis.YummyTitlePanel;
+    const metadata = globalThis.YummyAnimeEpisodes?.parse(document);
+    const strip = document.querySelector("#video .Yqy0");
+    if (!panel || panel.isWatched() || !strip || !metadata?.complete ||
+        metadata.total !== episode || metadata.released !== episode) return;
+    const host = document.createElement("div");
+    host.id = "yb-finish-title";
+    const root = host.attachShadow({ mode: "open" });
+    root.innerHTML = `
+      <style>
+        div { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:8px 0 12px; padding:10px 12px;
+          border-radius:6px; background:#292929; color:#fafafa; font:14px/1.4 system-ui,sans-serif; }
+        span { flex:1 1 180px; }
+        button { border:1px solid #666; border-radius:5px; background:transparent; color:inherit; padding:5px 10px;
+          font:inherit; cursor:pointer; }
+        #mark { color:#102219; border-color:#49cc85; background:#49cc85; font-weight:650; }
+        button:focus-visible { outline:2px solid white; outline-offset:2px; }
+      </style>
+      <div><span role="status">Останню серію завершено</span>
+        <button id="mark" type="button">Подивився</button>
+        <button id="later" type="button">Не зараз</button>
+      </div>`;
+    const mark = root.querySelector("#mark");
+    root.querySelector("#later").addEventListener("click", () => host.remove());
+    mark.addEventListener("click", async event => {
+      if (!event.isTrusted || mark.disabled) return;
+      mark.disabled = true;
+      if (panel.isWatched() || await panel.markWatched()) host.remove();
+      else {
+        root.querySelector("span").textContent = "Не вдалося зберегти. Спробуйте ще раз.";
+        mark.disabled = false;
+      }
+    });
+    strip.after(host);
+    finishPanel = host;
+  }
 
   function handlePlayback(player, message) {
     if (restoring) {
@@ -294,6 +429,8 @@
     if (!selection.episode || (!player.provider && message.episode && message.episode !== selection.episode)) return;
 
     const now = Date.now();
+    if (!message.ended && sameSelection(position, selection)) position.time = Math.floor(message.time);
+    if (finishedEpisode && !message.ended && message.playing) dismissFinish();
     const wasPlaying = lastPlayback?.episode === selection.episode && lastPlayback.voice === selection.voice &&
       lastPlayback.player === selection.player && lastPlayback.href === player.url.href && now - lastPlayback.at < 2000;
     if (message.playing) {
@@ -310,7 +447,12 @@
       .some(node => episodeNumber(node) === next);
     const episode = advance ? next : selection.episode;
     const time = advance ? 0 : Math.floor(message.time);
-    saveProgress({ ...selection, episode }, time, message.playing);
+    const progress = advance ? { ...selection, episode } : { ...selection, duration: message.duration };
+    saveProgress(progress, time, message.playing);
+    if (message.ended) {
+      position = null;
+      if (!advance && message.time >= message.duration - 2) offerFinish(selection.episode);
+    }
   }
 
   function cvhEvent(player, message) {
@@ -340,7 +482,7 @@
           ? session.playing && session.time >= 1 && session.time <= Math.min(2, session.duration / 2)
           : Math.abs(session.time - pending.time) <= Math.min(1, pending.time / 3, session.duration / 10);
         if (reached && session.time <= session.duration) {
-          saveProgress(currentSelection(), pending.time);
+          saveProgress({ ...currentSelection(), duration: session.duration }, pending.time);
           finishResume();
           return;
         }
@@ -382,9 +524,12 @@
   // Kodik can switch frames when skipping the ending before the old video reports ended.
   const videoTabs = document.querySelector("#video");
   if (videoTabs) activePlayer();
-  if (videoTabs) new MutationObserver(rememberAdvance).observe(videoTabs, {
-    childList: true, subtree: true, attributes: true, attributeFilter: ["src", "class"],
+  if (videoTabs) new MutationObserver(selectionChanged).observe(videoTabs, {
+    childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["src", "class"],
   });
 
   if (resumeRequested) restore();
+  else if (!["episode", "start_from", "player", "voice", "translation"].some(name => page.searchParams.has(name))) {
+    applyPreferences().catch(() => {});
+  }
 })();

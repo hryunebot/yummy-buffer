@@ -1,7 +1,10 @@
 (() => {
   "use strict";
 
-  const MAX_BYTES = 768 * 1024 * 1024;
+  const site = globalThis.YummySite;
+  if (!site && ["ceramet.net","fenixplay.xyz","ashdi.vip"].includes(location.hostname)) return;
+  // Two 24-minute renditions on YummyAnime.TV exceeded the legacy 768 MiB budget.
+  const MAX_BYTES = 1024 * 1024 * 1024;
   const MAX_FRAGMENT_BYTES = 24 * 1024 * 1024;
   const PREFETCH_BYTES = 24 * 1024 * 1024;
   const EXTENDED_BYTES = 128 * 1024 * 1024;
@@ -23,7 +26,7 @@
 
   function playerKey(value) {
     const player = new URL(value);
-    player.hash = "";
+    player.hash = site ? site.context() : "";
     player.searchParams.delete("start_from");
     player.searchParams.delete("skip_button");
     player.searchParams.delete("hide_resume_button");
@@ -32,13 +35,15 @@
   }
 
   function isPrefetchFrame() {
-    if (window.parent === window || !["#yummy-buffer-next", "#yummy-buffer-next-extended"].includes(location.hash)) return false;
+    if (window.parent === window ||
+        !["#yummy-buffer-next", "#yummy-buffer-next-extended", "#yummy-buffer-next-full"].includes(location.hash)) return false;
     const player = new URL(location.href);
     const number = Number(player.searchParams.get("episode"));
     return player.pathname.startsWith("/season/") && Number.isSafeInteger(number) && number > 1;
   }
 
   const prefetch = isPrefetchFrame();
+  const fullProbe = prefetch && location.hash === "#yummy-buffer-next-full";
   const extended = prefetch && location.hash === "#yummy-buffer-next-extended";
   const prefetchSeconds = extended ? 600 : 20;
   const prefetchBytes = extended ? EXTENDED_BYTES : PREFETCH_BYTES;
@@ -207,13 +212,98 @@
     };
   }
 
-  async function save(key, entry, activation, nextActivation) {
+  // Shared locks expose the episodes used by other tabs, including paused ones.
+  // The browser releases them when a document closes, even after a crash.
+  const lockPrefix = "yummy-buffer-active:";
+  let releaseEpisode;
+  function pinEpisode(activation) {
+    if (prefetch || !navigator.locks) return;
+    releaseEpisode?.();
+    const { promise, resolve } = Promise.withResolvers();
+    releaseEpisode = resolve;
+    activation.then(id => {
+      if (id && releaseEpisode === resolve) {
+        return navigator.locks.request(lockPrefix + id, { mode: "shared" }, () => promise);
+      }
+    }).catch(() => {});
+  }
+  window.addEventListener("pagehide", () => {
+    releaseEpisode?.();
+    releaseEpisode = null;
+  });
+  window.addEventListener("pageshow", event => {
+    if (event.persisted && activeEpisode) pinEpisode(activeEpisode);
+  });
+
+  async function activeEpisodes() {
+    const ids = new Set();
+    try {
+      const locks = await navigator.locks.query();
+      for (const { name } of [...locks.held, ...locks.pending]) {
+        if (name.startsWith(lockPrefix)) ids.add(name.slice(lockPrefix.length));
+      }
+    } catch (_) {
+      // Without Web Locks the current player and its successor are still protected.
+    }
+    return ids;
+  }
+
+  function reclaim(fragments, pinned, required, reserve, background, done) {
+    // Reading just the keys avoids copying hundreds of MiB of protected media.
+    const protectedKeys = new Set();
+    for (const id of pinned) {
+      const range = IDBKeyRange.bound([id], [id, []]);
+      const entries = fragments.index("coverage").getAllKeys(range);
+      entries.onsuccess = () => { for (const key of entries.result) protectedKeys.add(key); };
+    }
+    const fifo = fragments.index("savedAt").getAllKeys();
+    fifo.onsuccess = () => {
+      const victims = [];
+      const fallback = [];
+      let keys = fifo.result;
+      let index = 0;
+      let freed = 0;
+      function select() {
+        while (keys !== fallback && index < keys.length && protectedKeys.has(keys[index])) {
+          fallback.push(keys[index++]);
+        }
+        // Only normal playback can fall back to replacing protected data, and
+        // only to fit the requested segment itself, never to reserve space.
+        if (index === keys.length && !background && keys !== fallback && freed < required) {
+          keys = fallback;
+          index = 0;
+          reserve = 0;
+        }
+        if (freed >= required + reserve || index === keys.length) {
+          if (freed < required) return done(null);
+          for (const key of victims) fragments.delete(key);
+          return done(freed);
+        }
+        const key = keys[index++];
+        const read = fragments.get(key);
+        read.onsuccess = () => {
+          const entry = read.result;
+          // Initialization segments and older entries may have no coverage key.
+          if (keys !== fallback && pinned.has(entry.episodeId)) fallback.push(key);
+          else {
+            victims.push(key);
+            freed += entry.data.byteLength;
+          }
+          select();
+        };
+      }
+      select();
+    };
+  }
+
+  async function save(key, entry, activation, nextActivation, protectedId) {
     // Playback may transfer and detach the original ArrayBuffer as soon as it receives it.
     entry.data = entry.data.slice(0);
-    const [id, nextId] = await Promise.all([activation, nextActivation]);
+    const legacyProbe = prefetch && !protectedId;
+    const [id, nextId, pinned] = await Promise.all([activation, nextActivation, legacyProbe ? null : activeEpisodes()]);
     if (!id) return { reason: "storage" };
     entry.episodeId = id;
-    entry.prefetched = prefetch;
+    entry.prefetched = prefetch || Boolean(site?.target);
     if (prefetch) entry.prefetchSize = [id, entry.data.byteLength];
     if (entry.coverage) entry.coverage = [id, ...entry.coverage];
     key = await diskKey(key);
@@ -240,7 +330,7 @@
           fragments.put(entry, key);
           state.put(committedBytes, "bytes");
         };
-        if (prefetch) {
+        if (legacyProbe) {
           preparedBytesFor(fragments, id, staged => {
             if (staged + entry.data.byteLength > prefetchBytes) reason = "episode-limit";
             else if (bytes + entry.data.byteLength > MAX_BYTES) reason = "cache-full";
@@ -250,31 +340,26 @@
         }
         // Make room for the next episode while performing the foreground's normal FIFO
         // eviction. Its already prepared bytes count towards this reservation.
-        const reserve = nextId ? Math.min(PREFETCH_BYTES, Math.floor(MAX_BYTES / 32)) : 0;
+        const reserve = nextId && !protectedId ? Math.min(PREFETCH_BYTES, Math.floor(MAX_BYTES / 32)) : 0;
         if (bytes + entry.data.byteLength <= MAX_BYTES - reserve) {
           writeEntry();
           return;
         }
+        pinned.add(id);
+        if (protectedId) pinned.add(protectedId);
+        if (nextId) pinned.add(nextId);
         const evict = prepared => {
-          const needsRoom = () => bytes + entry.data.byteLength > MAX_BYTES - Math.max(0, reserve - prepared);
-          if (!needsRoom()) {
-            writeEntry();
-            return;
-          }
-          const cursorRequest = fragments.index("savedAt").openCursor();
-          cursorRequest.onsuccess = () => {
-            const cursor = cursorRequest.result;
-            if (cursor && needsRoom()) {
-              const oldest = cursor.value;
-              const size = oldest.data.byteLength;
-              if (oldest.prefetched && oldest.episodeId === nextId) prepared -= size;
-              bytes -= size;
-              cursor.delete();
-              cursor.continue();
+          const required = bytes + entry.data.byteLength - MAX_BYTES;
+          const extra = Math.max(0, reserve - prepared);
+          if (required + extra <= 0) return writeEntry();
+          reclaim(fragments, pinned, required, extra, Boolean(protectedId), freed => {
+            if (freed === null) {
+              reason = "cache-full";
               return;
             }
+            bytes -= freed;
             writeEntry();
-          };
+          });
         };
         if (reserve) preparedBytesFor(fragments, nextId, evict);
         else evict(0);
@@ -286,13 +371,16 @@
   }
 
   function keyFor(context) {
+    if (site && (context.frag?.encrypted || context.frag?.type !== "main" || (site.target && site.name !== "Ashdi" && site.selection().episode !== site.target))) return null;
     if (!context.frag || context.part || context.responseType !== "arraybuffer") return null;
     const url = new URL(context.url, location.href);
     if (url.protocol !== "https:") return null;
     const player = playerKey(location.href);
     if (episode !== player.href) {
+      if (site) resetSite();
       episode = player.href;
       activeEpisode = diskKey(episode);
+      pinEpisode(activeEpisode);
       activeNextEpisode = null;
       const number = Number(player.searchParams.get("episode"));
       if (!prefetch && player.pathname.startsWith("/season/") && Number.isSafeInteger(number) && number > 0) {
@@ -319,8 +407,90 @@
     return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
   }
 
+  async function inventory(items) {
+    const keys = await Promise.all(items.map(item => item.hash ??= diskKey(item.key)));
+    const db = await openDatabase();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction("fragments");
+      const store = tx.objectStore("fragments");
+      const requests = keys.map(key => store.getKey(key));
+      tx.oncomplete = () => resolve(requests.map(request => request.result !== undefined));
+      tx.onabort = () => reject(tx.error || new Error("cache"));
+    });
+  }
+
+  async function writeBackground(key, entry, activation) {
+    let protectedId = await activation;
+    if (fullProbe) {
+      const foreground = new URL(episode);
+      foreground.searchParams.set("episode", String(Number(foreground.searchParams.get("episode")) - 1));
+      protectedId = await diskKey(foreground.href);
+    }
+    if (!isCurrentActivation(activation)) return { reason: "storage" };
+    const result = await save(key, entry, activation, activeNextEpisode, protectedId);
+    if (!fullProbe && isCurrentActivation(activation) && result.bytes !== undefined) {
+      publishCache(result.bytes);
+      scheduleCoverage();
+    }
+    return result;
+  }
+
+  function publishDisk({ state, seconds, target, reason, revision, requiredBytes }) {
+    if (fullProbe) {
+      window.parent.postMessage({
+        type: "yummy-buffer:next-status", reason, requiredBytes, seconds, targetSeconds: target,
+        status: state === "unsupported" ? "failed" : state === "waiting" ? "loading" : state,
+        completeEpisode: state === "ready",
+      }, "*");
+      return;
+    }
+    const root = document.documentElement;
+    if (!root) return;
+    Object.assign(root.dataset, { ybDiskUrl: location.href, ybDiskState: state, ybDiskTarget: String(target), ybDiskSeconds: String(seconds),
+      ybDiskReason: reason || "", ybDiskRevision: String(revision) });
+  }
+
+  const parentSite = location.ancestorOrigins?.[0] || URL.parse(document.referrer)?.origin;
+  const diskQueue = (!prefetch || fullProbe) && window.parent !== window &&
+    (site || ["https://old.yummyani.me", "https://old.yummy-ani.me"].includes(parentSite)) &&
+    globalThis.YummyEpisodeCache?.create({ hidden: fullProbe, inventory, write: writeBackground, publish: publishDisk,
+      current: isCurrentActivation, maxBytes: MAX_FRAGMENT_BYTES });
+
+  // Closing another tab makes its previously pinned episode reclaimable even
+  // when no new network write arrives to emit a cache-room notification.
+  if (diskQueue && !prefetch && !site?.target && navigator.locks?.query) {
+    let previous, revision=0;
+    setInterval(async () => {
+      if (!activeEpisode || document.hidden) return;
+      try {
+        const own = await activeEpisode;
+        const held = await activeEpisodes();
+        held.delete(own);
+        const released = previous && [...previous].some(id=>!held.has(id));
+        previous = held;
+        if (!released) return;
+        const data = document.documentElement.dataset;
+        data.ybRoomRevision = String(++revision);
+        if (data.ybDiskState === "failed" && data.ybDiskReason === "cache-full") {
+          document.dispatchEvent(new Event("yb-disk-retry"));
+        }
+        notifyForeground("yummy-buffer:cache-released");
+      } catch (_) {}
+    },5000);
+  }
+
+  function resetSite() {
+    diskQueue?.pause();
+    activeEpisode = null;
+    episode = undefined;
+    const data = document.documentElement?.dataset;
+    if (data) for (const k of ["ybDiskState","ybDiskSeconds","ybDiskTarget","ybDiskUrl","ybCacheRanges","ybCacheRangesUrl"]) delete data[k];
+  }
+  if (site) document.addEventListener("yb-player-reset",resetSite);
+
   class CachedFragmentLoader {
     constructor(config) {
+      this.config = config;
       this.delegate = new config.loader(config);
       this.enabled = !config.progressive;
       this.pending = null;
@@ -356,6 +526,16 @@
         this.stats.aborted = true;
         callbacks.onAbort?.(this.stats, context, null);
       };
+      if (key && diskQueue && type === "main") {
+        diskQueue.observe(context, this.config, config, episode, activation);
+      }
+      if (fullProbe) {
+        // Let the native player open its playlist. The disk queue handles all media
+        // (including the initialization fragment) without decoding a second episode.
+        if (!key || !diskQueue || type !== "main") reportPrefetch("failed", "unsupported-loader");
+        abortRequest();
+        return;
+      }
       const loadFromNetwork = () => {
         const mainMedia = type === "main" && context.frag?.sn !== "initSegment";
         if (prefetch && !prefetchFinished && !key && mainMedia) {
@@ -372,6 +552,7 @@
         }
         const networkCallbacks = { ...callbacks };
         if (!prefetch && context.frag) {
+          if (diskQueue) diskQueue.pause();
           this.endNetwork?.();
           activeRequests++;
           publishNetwork();

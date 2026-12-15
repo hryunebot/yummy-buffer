@@ -1,18 +1,31 @@
 <!doctype html>
-<html lang="ru">
+<html lang="uk">
 <head>
   <meta charset="utf-8">
   <title>Yummy Buffer</title>
   <style>
     :root { color-scheme: dark; font: 14px/1.4 system-ui, sans-serif; }
-    body { margin: 0; width: 326px; background: #171a22; color: #edf0f7; }
-    main { padding: 18px; }
-    h1 { margin: 0 0 4px; font-size: 18px; }
-    .target { margin: 0 0 17px; color: #b0bbd2; }
-    label { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 12px 0; cursor: pointer; }
-    input[type=checkbox] { width: 18px; height: 18px; margin: 0; accent-color: #ed739c; cursor: pointer; }
-    p { color: #a4afc5; font-size: 12px; margin: 15px 0 0; }
-    #status { min-height: 17px; color: #a9edbc; margin-top: 8px; }
+    body { margin: 0; width: 354px; background: #171a22; color: #edf0f7; }
+    main { padding: 16px; }
+    header { display:flex; align-items:center; justify-content:space-between; }
+    h1 { margin: 0; font-size: 19px; letter-spacing: -.5px; }
+    h2 { font-size:13px; font-weight:550; margin:14px 0 6px; color:#bac3d4; }
+    label { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 0; cursor: pointer; }
+    input[type=checkbox] { flex:none; width: 18px; height: 18px; margin: 0; accent-color: #ff8587; cursor: pointer; }
+    p { color: #b2bdd0; font-size: 12px; margin: 8px 0 0; }
+    p:empty { margin: 0; }
+    #status { color: #a9edbc; }
+    #recentLinks { border-radius: 9px; overflow:hidden; background:#222733; }
+    #recent a { display:grid; grid-template-columns:16px minmax(0,1fr) auto; align-items:center; gap:6px;
+      padding:9px 10px; text-decoration:none; color:#f6f8ff; }
+    #recent a + a { border-top:1px solid #353d4d; }
+    #recent a::before { content:""; width:0; border:6px solid transparent; border-left:9px solid #ff8d90; margin-left:3px; }
+    #recent a:hover, #recent a:focus-visible { background:#353e52; outline-offset:-2px; }
+    #recent strong { font-size:13px; overflow-wrap:anywhere; }
+    #recent span { font-size:12px; color:#c4d0e4; font-variant-numeric:tabular-nums; }
+    #shortcuts { font-size:12px; }
+    #backupList { width:100%; font:inherit; padding:6px; margin-top:10px; }
+    #restoreBackup { width:100%; }
     details { border-top: 1px solid #404755; padding-top: 8px; margin-top: 10px; }
     summary {
       padding: 8px 10px; border-radius: 6px; background: #252c3a;
@@ -36,22 +49,39 @@
     ul { padding-left: 20px; max-height: 150px; overflow-y: auto; }
     a { color: #b9ccff; }
     .library-link {
-      display: block; margin-top: 10px; padding: 8px 10px; border-radius: 6px;
-      background: #252c3a; color: #f6f8ff; font-weight: 650; text-decoration: none;
+      display: block; padding: 7px 12px; border-radius: 7px;
+      background: #ff8587; color: #21171b; font-weight: 650; text-decoration: none;
     }
-    .library-link:hover { background: #36425a; }
+    .library-link:hover { background: #ffa6a6; }
   </style>
 </head>
 <body>
   <main>
-    <h1>Yummy Buffer</h1>
-    <div class="target">Буфер HLS — до 10 минут назад и вперёд</div>
-    <label for="showCounter">Счётчик в углу <input id="showCounter" type="checkbox" checked></label>
-    <label for="showTimeline">Загруженные участки на шкале <input id="showTimeline" type="checkbox" checked></label>
-    <label for="recoverVideo">Восстановление картинки <input id="recoverVideo" type="checkbox" checked></label>
-    <label for="prefetchNext">Подгружать следующую серию в Kodik <input id="prefetchNext" type="checkbox" checked></label>
+    <header>
+      <h1>Yummy Buffer</h1>
+      <a class="library-link" href="library.html" target="_blank" rel="noopener">Мій список</a>
+    </header>
+    <section id="recent" hidden>
+      <h2>Продовжити перегляд</h2>
+      <div id="recentLinks"></div>
+    </section>
+    <h2>Відтворення</h2>
+    <label for="compactMode">Компактний режим <input id="compactMode" type="checkbox"></label>
+    <label for="showCounter">Індикатор запасу <input id="showCounter" type="checkbox" checked></label>
+    <label for="autoHideCounter">Ховати індикатор за 3 секунди <input id="autoHideCounter" type="checkbox" checked></label>
+    <label for="showTimeline">Завантажені ділянки на шкалі <input id="showTimeline" type="checkbox" checked></label>
+    <label for="recoverVideo">Відновлювати зображення <input id="recoverVideo" type="checkbox" checked></label>
+    <label for="cacheFullEpisode">Зберігати серію повністю в кеші HLS <input id="cacheFullEpisode" type="checkbox" checked></label>
+    <label for="prefetchNext">Завантажувати наступну серію, якщо доступна <input id="prefetchNext" type="checkbox" checked></label>
+    <p id="shortcuts"><kbd>Alt + Z</kbd> — скасувати останнє перемотування</p>
     <p id="status" role="status" aria-live="polite"></p>
-    <a class="library-link" href="library.html" target="_blank" rel="noopener">Мій список</a>
+    <details id="backups">
+      <summary>Резервні копії списку</summary>
+      <p>У браузері зберігається до 7 версій списку. Відновлення повертає статуси й оцінки, зберігаючи нові тайтли.</p>
+      <select id="backupList" aria-label="Версія списку" hidden></select>
+      <button type="button" id="restoreBackup" hidden>Відновити вибрану версію</button>
+      <p id="backupStatus" role="status"></p>
+    </details>
     <details>
       <summary>Копіювання списку</summary>
       <ul id="animeEntries"></ul>

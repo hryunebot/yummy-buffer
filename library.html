@@ -14,7 +14,8 @@
     </header>
 
     <section id="continuePanel" class="continue" aria-labelledby="continueTitle" hidden>
-      <div>
+      <img id="continuePoster" class="poster" referrerpolicy="no-referrer" alt="" hidden>
+      <div class="continue-info">
         <h2 id="continueTitle"></h2>
         <p id="continueDetails"></p>
       </div>
@@ -39,6 +40,14 @@
           <option value="none">Без оцінки</option>
         </select>
       </label>
+      <label>
+        Сортувати за
+        <select id="sortOrder">
+          <option value="viewed">Останнім переглядом</option>
+          <option value="updated">Останньою зміною</option>
+          <option value="title">Назвою</option>
+        </select>
+      </label>
       <label class="new-episodes">
         <input id="newEpisodesOnly" type="checkbox">
         Є нові серії
@@ -46,6 +55,11 @@
     </div>
 
     <p id="results" class="results" role="status">Завантажуємо список…</p>
+    <section id="todaySection" class="watching today" aria-labelledby="todayTitle" hidden>
+      <h2 id="todayTitle" class="group-heading">Сьогодні вийшли</h2>
+      <p class="today-note">Нові серії та озвучки на Ямі за київським часом</p>
+      <ul id="todayTitles" class="titles"></ul>
+    </section>
     <section id="watchingSection" class="watching" aria-labelledby="watchingTitle" hidden>
       <h2 id="watchingTitle" class="group-heading">Дивлюся</h2>
       <ul id="watchingTitles" class="titles"></ul>
@@ -54,9 +68,15 @@
     <ul id="titles" class="titles"></ul>
     <template id="titleRow">
       <li>
+        <div class="cover" aria-hidden="true">
+          <span></span>
+          <img class="poster" loading="lazy" decoding="async" referrerpolicy="no-referrer" alt="" hidden>
+        </div>
         <div class="title-info">
           <a class="title" target="_blank" rel="noopener noreferrer"></a>
+          <p class="title-today" hidden></p>
           <p class="title-progress" hidden></p>
+          <progress class="episode-progress" aria-label="Переглянуто серій" hidden></progress>
           <p class="title-episodes" hidden></p>
           <p class="title-ahead" hidden></p>
           <p class="title-next" hidden></p>

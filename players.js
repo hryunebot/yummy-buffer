@@ -3,6 +3,7 @@
   const titleOrigins = new Set(["https://old.yummyani.me", "https://old.yummy-ani.me"]);
 
   function externalProvider(value) {
+    if (globalThis.YummySite && value === location.href) return globalThis.YummySite.name;
     const url = URL.parse(value);
     if (!url || url.protocol !== "https:" || url.username || url.password || url.port) return null;
     if (url.hostname === "alloha.yani.tv") return "Alloha";
@@ -12,6 +13,7 @@
   }
 
   function playerParentOrigin() {
+    if (globalThis.YummySite) return globalThis.YummySite.topOrigin;
     if (window.parent === window) return null;
     const ancestors = location.ancestorOrigins;
     const origin = ancestors?.[0] || URL.parse(document.referrer)?.origin;
@@ -22,6 +24,7 @@
   }
 
   function isPlaybackVideo(provider, video) {
+    if (globalThis.YummySite) return video.matches(globalThis.YummySite.selector);
     if (provider === "Alloha") return video.matches("video.allplay__video:not(.rmp-ad-vast-video-player)");
     return provider === "CVH" && video.matches("video:not(.rmp-ad-vast-video-player)");
   }

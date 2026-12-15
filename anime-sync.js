@@ -1,4 +1,5 @@
 importScripts("anime-list.js");
+importScripts("anime-backups.js");
 
 const { prefix, labels, idPattern, identity, destination, entries, scopeOf, oldSiteOrigin, oldSiteMirrorOrigin,
   isReadKey, isWriteKey } = globalThis.YummyAnimeList;
@@ -21,6 +22,22 @@ function updateLocal(action) {
   localQueue = next.catch(() => {});
   return next;
 }
+
+async function saveListChanges(data, changes, restoring = false) {
+  const backup = globalThis.YummyBackups;
+  // Preserve the current list before a restore or the first edit after upgrading.
+  let copies = data["anime:backups"];
+  if (restoring) copies = await backup.checkpoint(data);
+  else if (!copies) copies = await backup.checkpoint(data).catch(() => []);
+  await chrome.storage.local.set(changes);
+  await backup.checkpoint({ ...data, ...changes, "anime:backups": copies }).catch(() => {});
+}
+
+chrome.runtime.onInstalled?.addListener(() => {
+  updateLocal(async () => {
+    await globalThis.YummyBackups.checkpoint(await chrome.storage.local.get(null));
+  }).catch(() => {});
+});
 
 function updateConnection(action) {
   const next = connectionQueue.then(async () => {
@@ -200,7 +217,8 @@ async function pullChanges(settings) {
       if (remote.deleted && local?.scope !== scope) continue;
       changes[key] = remote;
     }
-    await chrome.storage.local.set(changes);
+    if (Object.keys(changes).length > 1) await saveListChanges(latest, changes);
+    else await chrome.storage.local.set(changes);
     return true;
   });
 }
@@ -242,20 +260,22 @@ function validRating(rating) {
 
 async function saveRecord(message, title) {
   const key = prefix + title.id;
-  const data = await chrome.storage.local.get([key, SETTINGS]);
+  const data = await chrome.storage.local.get(null);
   const previous = data[key];
+  if (message.expectedUpdated !== undefined && (previous?.updated ?? null) !== message.expectedUpdated) {
+    return false;
+  }
   const settings = data[SETTINGS];
-  const scope = scopeOf(settings);
+  const scope = title.site ? null : scopeOf(settings);
   const updated = Math.max(Date.now(), (previous?.updated ?? 0) + 1);
   let record;
   if (message.type === "anime:delete") {
     if (!previous || previous.deleted) return false;
     record = { id: title.id, updated, deleted: true };
   } else if (message.type === "anime:rate") {
-    const { rating, expectedRating, expectedUpdated } = message;
+    const { rating, expectedRating } = message;
     if (!previous || previous.deleted || !validRating(rating) ||
-        (previous.rating ?? null) !== expectedRating ||
-        (expectedUpdated !== undefined && previous.updated !== expectedUpdated)) return false;
+        (previous.rating ?? null) !== expectedRating) return false;
     record = { ...title, title: previous.title, status: previous.status, rating, updated };
   } else {
     const { status, rating } = message;
@@ -267,8 +287,35 @@ async function saveRecord(message, title) {
   if (scope && (!record.deleted || previous.scope === scope)) {
     changes[itemKey(PENDING, scope, record.id)] = record;
   }
-  await chrome.storage.local.set(changes);
+  await saveListChanges(data, changes);
   return record;
+}
+
+async function restoreBackup(message) {
+  if (!Number.isSafeInteger(message.id) || message.id < 1) return { ok: false };
+  const backup = globalThis.YummyBackups;
+  const data = await chrome.storage.local.get(null);
+  const records = await backup.read(data, message.id);
+  const scope = scopeOf(data[SETTINGS]);
+  if (!records || scope !== message.scope) return { ok: false };
+  const changes = {};
+  let count = 0;
+  for (const item of records) {
+    const key = prefix + item.id;
+    const previous = data[key];
+    if (previous && !previous.deleted && previous.status === item.status && previous.rating === item.rating) continue;
+    // Only requeue edits already associated with this same server list.
+    const record = {
+      id: item.id, title: previous?.title || item.title, url: previous?.url || item.url,
+      status: item.status, rating: item.rating, updated: Math.max(Date.now(), (previous?.updated ?? 0) + 1),
+    };
+    if (previous?.scope) record.scope = previous.scope;
+    if (scope && record.scope === scope) changes[itemKey(PENDING, scope, item.id)] = wireRecord(record);
+    changes[key] = record;
+    count++;
+  }
+  if (count) await saveListChanges(data, changes, true);
+  return { ok: true, count };
 }
 
 async function connect(message) {
@@ -305,7 +352,7 @@ async function enqueueTransfer(message) {
     if (!scope || message.list !== settings.list || message.session !== settings.session) {
       return { ok: false, error: "wrong_list" };
     }
-    const records = entries(data).filter(record => !record.deleted);
+    const records = entries(data).filter(record => !record.deleted && !identity(record.url)?.site);
     if (records.length > (settings.maxTitles ?? 5000)) return { ok: false, error: "list_full" };
     const changes = {};
     for (const record of records) {
@@ -367,7 +414,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     const title = identity(sender.url);
     if (!title) return false;
     updateLocal(() => saveRecord(message, title)).then(record => {
-      respond(record ? { ok: true, record } : { ok: false });
+      respond(record ? { ok: true, record } : { ok: false, conflict: true });
       if (record) requestSync();
     }, () => respond({ ok: false }));
     return true;
@@ -380,6 +427,21 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     }
   }
   if (sender.url !== chrome.runtime.getURL("popup.html")) return false;
+
+  if (message?.type === "anime:backups") {
+    updateLocal(async () => {
+      const backup = globalThis.YummyBackups;
+      return { ok: true, copies: await backup.list(await chrome.storage.local.get(null)) };
+    }).then(respond, () => respond({ ok: false }));
+    return true;
+  }
+  if (message?.type === "anime:restore") {
+    updateLocal(() => restoreBackup(message)).then(result => {
+      respond(result);
+      if (result.count && message.scope) requestSync();
+    }, () => respond({ ok: false }));
+    return true;
+  }
 
   let operation;
   switch (message?.type) {

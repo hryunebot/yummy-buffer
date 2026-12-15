@@ -53,6 +53,19 @@
     return null;
   }
 
+  // Combine coverage only for the timeline. The playback counter and recovery
+  // logic still need the actual media buffer, including its gaps.
+  function merge(memory, disk) {
+    if (!disk.length) return memory;
+    const result = [];
+    for (const [start, end] of [...memory, ...disk].sort((a, b) => a[0] - b[0])) {
+      const last = result[result.length - 1];
+      if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+      else result.push([start, end]);
+    }
+    return result;
+  }
+
   function percentages(ranges, duration) {
     if (!Number.isFinite(duration) || duration <= 0) return [];
     return ranges.map(([start, end]) => ({
@@ -61,5 +74,5 @@
     }));
   }
 
-  return Object.freeze({ read, around, seamTarget, percentages });
+  return Object.freeze({ read, around, seamTarget, merge, percentages });
 });

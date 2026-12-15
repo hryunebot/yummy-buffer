@@ -69,6 +69,9 @@
       if (!config.fLoader && typeof globalThis.YummyCachedFragmentLoader === "function") {
         config.fLoader = globalThis.YummyCachedFragmentLoader;
       }
+      if (!config.pLoader && config.fLoader === globalThis.YummyCachedFragmentLoader && globalThis.YummyEpisodeCache) {
+        config.pLoader = globalThis.YummyEpisodeCache.PlaylistLoader;
+      }
       if (!Object.entries(TARGET).every(([key, value]) => config[key] === value)) return false;
       confirmedSource = source;
       publish();
