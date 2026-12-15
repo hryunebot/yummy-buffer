@@ -134,6 +134,11 @@
   function mount() {
     if (title.site && identity(location.href)?.id!==title.id) {host.remove();return;}
     if (videoBlock?.isConnected && host.nextElementSibling === videoBlock) return;
+    if (globalThis.YummySite?.inline) {
+      videoBlock=document.querySelector(globalThis.YummySite.base);
+      if(videoBlock)videoBlock.before(host);
+      return;
+    }
     if (title.site) {
       if (identity(location.href)?.id!==title.id) {host.remove();return;}
       videoBlock=document.querySelector({tv:".inner-page__player",tube:".playlist-container",hub:"h1",vost:"#kinoplayer"}[title.site]);

@@ -463,3 +463,5 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   }).catch(() => respond({ ok: false, error: "network" }));
   return true;
 });
+
+if (chrome.scripting?.registerContentScripts) importScripts("universal-worker.js");

@@ -2,6 +2,7 @@
   "use strict";
 
   const site = globalThis.YummySite;
+  if (globalThis.YummyCinemaPage && !site?.inline) return;
   if (!site && ["ceramet.net","fenixplay.xyz","ashdi.vip"].includes(location.hostname)) return;
   // Two 24-minute renditions on YummyAnime.TV exceeded the legacy 768 MiB budget.
   const MAX_BYTES = 1024 * 1024 * 1024;
@@ -26,6 +27,7 @@
 
   function playerKey(value) {
     const player = new URL(value);
+    if(site?.inline)player.searchParams.delete("ybResume");
     player.hash = site ? site.context() : "";
     player.searchParams.delete("start_from");
     player.searchParams.delete("skip_button");
@@ -451,7 +453,7 @@
   }
 
   const parentSite = location.ancestorOrigins?.[0] || URL.parse(document.referrer)?.origin;
-  const diskQueue = (!prefetch || fullProbe) && window.parent !== window &&
+  const diskQueue = (!prefetch || fullProbe) && (site?.inline || window.parent !== window) &&
     (site || ["https://old.yummyani.me", "https://old.yummy-ani.me"].includes(parentSite)) &&
     globalThis.YummyEpisodeCache?.create({ hidden: fullProbe, inventory, write: writeBackground, publish: publishDisk,
       current: isCurrentActivation, maxBytes: MAX_FRAGMENT_BYTES });

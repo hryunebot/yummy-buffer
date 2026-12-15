@@ -58,7 +58,7 @@
       paused:video.paused,seeking:video.seeking,ended:video.ended,restored,ready,
       room:data.ybRoomRevision,disk:diskSummary(data),failed:data.ybDiskState==="failed"},site.topOrigin);
   }
-  if (site) {
+  if (site && !site.inline) {
     window.addEventListener("message",e=>{
       if (e.origin!==site.topOrigin || e.source!==window.top || !e.data) return;
       const {type,episode,season,voice,time,duration}=e.data;
@@ -622,7 +622,9 @@
     for (const video of videos) if (!video.isConnected) videos.delete(video);
     const candidates = external ? [...videos].filter(v => {
       if (!globalThis.YummyPlayers.isPlaybackVideo(external, v)) return false;
+      if (site?.inline && Number.isFinite(v.duration) && v.duration<60) return false;
       const rect = v.getBoundingClientRect();
+      if (site?.inline && (rect.width<160 || rect.height<85)) return false;
       const style = getComputedStyle(v);
       return rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0 &&
         rect.left < innerWidth && rect.top < innerHeight && style.visibility === "visible" && style.opacity !== "0";
@@ -654,7 +656,8 @@
       Number.isFinite(video.duration) && video.duration > 0;
     const ranges = mediaReady ? bufferRanges.read(video.buffered, video.duration) : [];
     const { ahead, behind } = bufferRanges.around(ranges, video.currentTime);
-    if (site) reportSite(video,ahead,confirmed);
+    if (site?.inline) globalThis.YummyCinemaProgress?.(video);
+    else if (site) reportSite(video,ahead,confirmed);
     if (mediaReady) {
       if (site) diskActivity(video,ahead,confirmed,networkActivity(performance.now()));
       reportPlayback(video, ahead, confirmed);
@@ -743,6 +746,11 @@
     findShadowVideos(document);
     // An existing element may acquire a shadow root without a light-DOM mutation.
     setInterval(() => findShadowVideos(document), 2000);
+  }
+  if(site?.inline){
+    document.addEventListener("scroll",scheduleUpdate,{capture:true,passive:true});
+    window.addEventListener("resize",scheduleUpdate,{passive:true});
+    document.addEventListener("fullscreenchange",scheduleUpdate);
   }
   setInterval(update, 500);
 })();

@@ -6,6 +6,7 @@
   const instances = new WeakMap();
   function configure(hls,video) {
     if (!(video instanceof HTMLVideoElement) || !video.matches(site.selector) || video.mediaKeys) return;
+    if (site.inline && !site.eligible(video)) return;
     const c = hls?.config;
     if (!c || c.emeEnabled || !Object.keys(limits).every(k => typeof c[k] === "number")) return;
     const old = instances.get(hls);

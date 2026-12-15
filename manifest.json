@@ -1,13 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "Yummy Buffer",
-  "version": "2.2.0",
+  "name": "Yummy Buffer Universal",
+  "version": "3.0.0",
   "options_ui": {
     "page": "popup.html",
     "open_in_tab": false
   },
   "permissions": [
-    "storage"
+    "storage",
+    "scripting",
+    "activeTab"
   ],
   "optional_host_permissions": [
     "https://*/*"
@@ -19,7 +21,7 @@
     "default_title": "Yummy Buffer — налаштування",
     "default_popup": "popup.html"
   },
-  "description": "Буфер, кеш серій, список і прогрес для Ямі, YummyAnime.TV, AniTube, AniHub та AnimeVost.",
+  "description": "Буфер, кеш і прогрес для відео. Вбудовані профілі та універсальний режим на вибраних сайтах HTTPS.",
   "content_scripts": [
     {
       "matches": [
@@ -150,6 +152,66 @@
         "site-title.js"
       ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://filmix.gg/*",
+        "https://www.filmix.gg/*",
+        "https://filmix.me/*",
+        "https://www.filmix.me/*",
+        "https://hdrezka.ag/*",
+        "https://www.hdrezka.ag/*",
+        "https://rezka.ag/*",
+        "https://www.rezka.ag/*"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": true,
+      "js": [
+        "cinema.js",
+        "episode-cache.js",
+        "fragment-cache.js",
+        "site-hls.js"
+      ]
+    },
+    {
+      "matches": [
+        "https://filmix.gg/*",
+        "https://www.filmix.gg/*",
+        "https://filmix.me/*",
+        "https://www.filmix.me/*",
+        "https://hdrezka.ag/*",
+        "https://www.hdrezka.ag/*",
+        "https://rezka.ag/*",
+        "https://www.rezka.ag/*"
+      ],
+      "run_at": "document_end",
+      "all_frames": true,
+      "js": [
+        "cinema.js",
+        "anime-list.js",
+        "cinema-progress.js",
+        "players.js",
+        "buffer-ranges.js",
+        "frame-watchdog.js",
+        "content.js"
+      ]
+    },
+    {
+      "matches": [
+        "https://filmix.gg/*-*.html*",
+        "https://www.filmix.gg/*-*.html*",
+        "https://filmix.me/*-*.html*",
+        "https://www.filmix.me/*-*.html*",
+        "https://hdrezka.ag/*-*.html*",
+        "https://www.hdrezka.ag/*-*.html*",
+        "https://rezka.ag/*-*.html*",
+        "https://www.rezka.ag/*-*.html*"
+      ],
+      "run_at": "document_idle",
+      "js": [
+        "anime-title.js"
+      ]
     }
   ]
 }

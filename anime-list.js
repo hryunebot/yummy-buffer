@@ -13,6 +13,11 @@
   function identity(value) {
     const url = URL.parse(value);
     if (url?.protocol !== "https:" || url.username || url.password) return null;
+    const cinema = {"filmix.gg":"filmix","filmix.me":"filmix","hdrezka.ag":"rezka","rezka.ag":"rezka"}[url.hostname.replace(/^www\./,"")];
+    if (cinema && !url.port && !/^\/(mnews|news|articles)\//.test(url.pathname)) {
+      const id = /\/(\d{1,15})-[^/]+\.html\/?$/i.exec(url.pathname)?.[1];
+      if (id) return {site:cinema,id:"yb."+cinema+"."+id,url:url.origin+url.pathname};
+    }
     const sites = {
       "yummyanime.tv":["tv",/^\/(\d+)-[\w-]+\.html$/i],
       "anitube.in.ua":["tube",/^\/(\d+)-[\w-]+\.html$/i],

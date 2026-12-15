@@ -53,6 +53,22 @@
       background: #ff8587; color: #21171b; font-weight: 650; text-decoration: none;
     }
     .library-link:hover { background: #ffa6a6; }
+    #yb-panel { margin:14px 0 12px; border:1px solid #394355; border-radius:12px; padding:12px; background:#202634; }
+    #yb-panel .yb-title, #yb-actions, #yb-panel .yb-row { display:flex; align-items:center; gap:8px; }
+    #yb-panel .yb-title { font-size:12px; color:#bbc8e1; }
+    #yb-panel .yb-title span { background:#384154; border-radius:5px; padding:1px 5px; font-variant-numeric:tabular-nums; }
+    #yb-mode { margin-left:auto; font-style:normal; color:#9bdfc5; }
+    #yb-host { display:block; font-size:16px; margin-top:5px; overflow-wrap:anywhere; }
+    #yb-panel button { min-height:34px; padding:6px 9px; font-size:13px; }
+    #yb-actions button { flex:1; }
+    #yb-enable { background:#ff8587; color:#21171b; border-color:#ff8587; }
+    #yb-enable:not(:disabled):hover { background:#ffa6a6; }
+    #yb-panel .yb-row { justify-content:space-between; overflow-wrap:anywhere; font-size:12px; margin:6px 0; }
+    #yb-panel .yb-row button { flex:none; margin-top:0; }
+    #yb-panel summary { font-size:13px; padding:4px 0; background:transparent; color:#ced8ec; }
+    #yb-panel label { font-size:13px; }
+    #yb-panel #yb-result { color:#ffce9b; }
+    #yb-add button { width:100%; }
   </style>
 </head>
 <body>
@@ -61,6 +77,22 @@
       <h1>Yummy Buffer</h1>
       <a class="library-link" href="library.html" target="_blank" rel="noopener">Мій список</a>
     </header>
+    <section id="yb-panel" aria-label="Універсальний режим">
+      <div class="yb-title"><b>Universal</b><span>3.0</span><i id="yb-mode"></i></div>
+      <strong id="yb-host" dir="ltr"></strong>
+      <div id="yb-actions"></div>
+      <p id="yb-tip"></p>
+      <div id="yb-frames"></div>
+      <p id="yb-result" role="status"></p>
+      <details id="yb-sites">
+        <summary>Керування сайтами</summary>
+        <div id="yb-list"></div>
+        <form id="yb-add"><label>Сайт або адреса плеєра HTTPS<input type="text" id="yb-address" placeholder="example.org" autocomplete="off" required></label><button>Дозволити</button></form>
+        <p>Доступ діє тільки для вказаного домену. Для вбудованого плеєра потрібні обидва домени. Додавайте лише знайомі сайти.</p>
+        <label>Пам’ятати позицію на цих сайтах <input id="yb-remember" type="checkbox" checked></label>
+        <button type="button" id="yb-forget">Очистити позиції Universal</button>
+      </details>
+    </section>
     <section id="recent" hidden>
       <h2>Продовжити перегляд</h2>
       <div id="recentLinks"></div>
@@ -114,5 +146,7 @@
   <script src="popup.js"></script>
   <script src="anime-list.js"></script>
   <script src="anime-settings.js"></script>
+  <script src="universal-common.js"></script>
+  <script src="universal-popup.js"></script>
 </body>
 </html>

@@ -24,6 +24,7 @@
   }
 
   function isPlaybackVideo(provider, video) {
+    if (globalThis.YummySite?.inline) return globalThis.YummySite.eligible(video);
     if (globalThis.YummySite) return video.matches(globalThis.YummySite.selector);
     if (provider === "Alloha") return video.matches("video.allplay__video:not(.rmp-ad-vast-video-player)");
     return provider === "CVH" && video.matches("video:not(.rmp-ad-vast-video-player)");

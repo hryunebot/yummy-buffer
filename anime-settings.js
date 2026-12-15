@@ -193,7 +193,10 @@
       if (result?.ok) {
         const disconnect = message.type === "anime:disable" || message.type === "anime:delete-list";
         if (previous && (disconnect || (target && previous.permission !== target.permission))) {
-          await chrome.permissions.remove({ origins: [previous.permission] });
+          const domains = (await chrome.storage.local.get("yb3:domains"))?.["yb3:domains"];
+          if (!Array.isArray(domains) || !domains.includes(new URL(previous.permission).hostname)) {
+            await chrome.permissions.remove({ origins: [previous.permission] });
+          }
         }
         if (target) key.value = "";
       }
