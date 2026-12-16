@@ -1,6 +1,7 @@
 (() => {
   "use strict";
-  const known = [...new Set(chrome.runtime.getManifest().content_scripts.flatMap(s => s.matches.map(m => m.split("/")[2])))];
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
+  const known = [...new Set(ybApi.runtime.getManifest().content_scripts.flatMap(s => s.matches.map(m => m.split("/")[2])))];
   function host(url) {
     try {
       const u = new URL(url);

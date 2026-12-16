@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
 
   const cachePrefix = "anime:episodes:";
   const rowLabels = new Map([
@@ -69,14 +70,14 @@
   const card = parse(document);
   if (!card) return;
   async function saveCard() {
-    const data = await chrome.storage.local.get([key, titleKey]);
+    const data = await ybApi.storage.local.get([key, titleKey]);
     const saved = data[key];
     if (!data[titleKey] || data[titleKey].deleted || saved?.checkedAt >= checkedAt) return;
     if (checkedAt - saved?.checkedAt < 300000 &&
         Object.keys(card).every(field => saved[field] === card[field])) return;
-    await chrome.storage.local.set({ [key]: mergeCard(saved, card, checkedAt) });
+    await ybApi.storage.local.set({ [key]: mergeCard(saved, card, checkedAt) });
   }
-  chrome.storage.onChanged.addListener((changes, area) => {
+  ybApi.storage.onChanged.addListener((changes, area) => {
     if (area === "local" && changes[titleKey]?.newValue && !changes[titleKey].newValue.deleted) {
       saveCard().catch(() => {});
     }

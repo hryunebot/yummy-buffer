@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
   const {host, builtin, pattern, valid, clean, key} = YBUniversal;
   const $ = id => document.getElementById("yb-"+id);
   const notify = s => { $("result").textContent = s; };
@@ -24,8 +25,8 @@
     if (!valid(h)) return notify(builtin(h) ? "Вже є вбудована підтримка." : "Вкажіть точний домен HTTPS без маски, порту та облікових даних.");
     busy = true;
     try {
-      if (mode === "on" && !await chrome.permissions.request({origins:[pattern(h)]})) return notify("Доступ не надано.");
-      const result = await chrome.runtime.sendMessage({type:"yb3:change", host:h, mode, tabId:site === h ? tab.id : null});
+      if (mode === "on" && !await ybApi.permissions.request({origins:[pattern(h)]})) return notify("Доступ не надано.");
+      const result = await ybApi.runtime.sendMessage({type:"yb3:change", host:h, mode, tabId:site === h ? tab.id : null});
       if (!result?.ok) throw Error();
       $("address").value = "";
       notify(result.permissionKept ? "Режим вимкнено. Браузер залишив дозвіл на домен." : mode === "off" ? "Вимкнено." : mode === "once" ? "Увімкнено до перезавантаження." :
@@ -35,7 +36,7 @@
     finally { busy = false; }
   }
   async function draw() {
-    const data = await chrome.storage.local.get([key,"yb3:remember"]);
+    const data = await ybApi.storage.local.get([key,"yb3:remember"]);
     list = clean(data[key]);
     $("remember").checked = data["yb3:remember"] !== false;
     $("list").replaceChildren(...list.map(h => row(h,true,false)));
@@ -45,7 +46,7 @@
     let info;
     if (site && !builtinHere) {
       try {
-        [info] = await chrome.scripting.executeScript({target:{tabId:tab.id},func:() => ({
+        [info] = await ybApi.scripting.executeScript({target:{tabId:tab.id},func:() => ({
           once:globalThis.__yb3session?.once === true,
           frames:[...document.querySelectorAll("iframe[src]")].filter(f => f.clientWidth >= 240 && f.clientHeight >= 130)
             .slice(0,16).map(f => { try { return new URL(f.src).origin; } catch { return ""; } })
@@ -65,7 +66,7 @@
     else {
       $("actions").append(button("Увімкнути на сайті",() => change(site,"on"),"enable"));
       if (temporary) $("actions").append(button("Зупинити",async () => {
-        await chrome.tabs.sendMessage(tab.id,{type:"yb3:stop"},{frameId:0}).catch(() => {});
+        await ybApi.tabs.sendMessage(tab.id,{type:"yb3:stop"},{frameId:0}).catch(() => {});
         await draw();
       },"stop"));
       else $("actions").append(button("Лише зараз",() => change(site,"once"),"once"));
@@ -78,15 +79,15 @@
     const text = $("address").value.trim();
     change(host(text.includes("://") ? text : "https://"+text),"on");
   });
-  $("remember").addEventListener("change",() => chrome.storage.local.set({"yb3:remember":$("remember").checked}));
+  $("remember").addEventListener("change",() => ybApi.storage.local.set({"yb3:remember":$("remember").checked}));
   $("forget").addEventListener("click", async () => {
-    const keys = Object.keys(await chrome.storage.local.get(null)).filter(k => k.startsWith("yb3:pos:"));
-    await chrome.storage.local.remove(keys);
+    const keys = Object.keys(await ybApi.storage.local.get(null)).filter(k => k.startsWith("yb3:pos:"));
+    await ybApi.storage.local.remove(keys);
     notify("Збережені позиції Universal очищено.");
   });
   (async () => {
     const q = new URLSearchParams(location.search).get("tab");
-    tab = q && /^\d+$/.test(q) ? await chrome.tabs.get(+q) : (await chrome.tabs.query({active:true,currentWindow:true}))[0];
+    tab = q && /^\d+$/.test(q) ? await ybApi.tabs.get(+q) : (await ybApi.tabs.query({active:true,currentWindow:true}))[0];
     site = host(tab?.url);
     if (Number.isInteger(tab?.id) && (!site || builtin(site))) {
       const url = await globalThis.YBPopupTitle(tab.id).catch(() => null);

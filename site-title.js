@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
   const list = globalThis.YummyAnimeList;
   const title = list.identity(location.href);
   if (!title?.site || window !== window.top) return;
@@ -269,12 +270,12 @@
       clearInterval(timer);
     },350);
   }
-  chrome.storage.local.get({...prefs,[key]:null}).then(data=>{
+  ybApi.storage.local.get({...prefs,[key]:null}).then(data=>{
     for (const k of Object.keys(prefs)) prefs[k]=data[k];
     prefsReady=true;
     if (new URL(location.href).searchParams.get("ybResume")==="1") restorePage(data[key]);
   });
-  chrome.storage.onChanged.addListener((changes,area)=>{
+  ybApi.storage.onChanged.addListener((changes,area)=>{
     if(area!=="local")return;
     const oldDepth=depth();
     for(const k of Object.keys(prefs))if(changes[k])prefs[k]=changes[k].newValue;
@@ -324,7 +325,7 @@
     const record={title:(document.querySelector("h1")?.textContent.trim()||document.title).slice(0,180),
       url:title.url,origin:location.origin,episode:n,season:data.season,voice:data.voice,player:data.player,
       time:data.ended?0:data.time,duration:data.duration,updated:Date.now()};
-    chrome.storage.local.set({[key]:record}).catch(()=>{});
+    ybApi.storage.local.set({[key]:record}).catch(()=>{});
   });
   document.addEventListener("keydown",e=>{
     if (e.altKey && e.code==="KeyZ" && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.repeat &&

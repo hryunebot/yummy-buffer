@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
 
   const title = globalThis.YummyAnimeList.identity(location.href);
   if (!title) return;
@@ -107,7 +108,7 @@
 
   async function applyPreferences() {
     const revision = attempt;
-    const saved = await chrome.storage.local.get([key, preferenceKeys.voice, preferenceKeys.player]);
+    const saved = await ybApi.storage.local.get([key, preferenceKeys.voice, preferenceKeys.player]);
     const voice = saved[preferenceKeys.voice];
     const player = saved[preferenceKeys.player];
     if (saved[key] || (!voice && !player) || revision !== attempt) return;
@@ -221,7 +222,7 @@
 
   function saveLocal(name, value) {
     try {
-      chrome.storage.local.set({ [name]: value }).catch(() => {});
+      ybApi.storage.local.set({ [name]: value }).catch(() => {});
     } catch (_) {
       // An already open tab can outlive the context of a reloaded extension.
     }
@@ -277,7 +278,7 @@
   async function restore(mode = "saved") {
     const revision = stopAttempt();
     try {
-      const stored = bookmark || (await chrome.storage.local.get(key))[key];
+      const stored = bookmark || (await ybApi.storage.local.get(key))[key];
       if (revision !== attempt) return;
       if (!stored || !Number.isInteger(stored.episode) || stored.episode < 1 ||
           !Number.isFinite(stored.time) || stored.time < 0) {

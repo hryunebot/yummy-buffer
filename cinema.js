@@ -10,7 +10,7 @@
     "#cdnplayer-container, #cdnplayer, #oframecdnplayer, .b-player, #player";
   let page, url;
   try {
-    if ([...location.ancestorOrigins].some(origin => origin !== location.origin)) return;
+    if (Array.from(location.ancestorOrigins || []).some(origin => origin !== location.origin)) return;
     if (window !== top && (!window.frameElement?.closest(base) || window.parent!==window.top)) return;
     page = window.top.document;
     url = new URL(window.top.location.href);

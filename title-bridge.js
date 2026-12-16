@@ -1,13 +1,14 @@
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
   // This script is intentionally DOM-read-only. The list editor belongs to
   // the extension popup. No page nodes, keyboard handlers or mutation observers.
   if (window !== window.top || !globalThis.YummyAnimeList) return;
   const {identity} = globalThis.YummyAnimeList;
-  const popup = chrome.runtime.getURL("popup.html");
+  const popup = ybApi.runtime.getURL("popup.html");
   const operations = new Set(["anime:save", "anime:rate", "anime:delete"]);
-  chrome.runtime.onMessage.addListener((message, sender, respond) => {
-    if (sender.id !== chrome.runtime.id || sender.url?.split("?")[0] !== popup ||
+  ybApi.runtime.onMessage.addListener((message, sender, respond) => {
+    if (sender.id !== ybApi.runtime.id || sender.url?.split("?")[0] !== popup ||
         message?.type !== "yb:list-editor") return false;
     const title = identity(location.href);
     if (!title?.site) { respond({ok:false}); return false; }
@@ -20,7 +21,7 @@
       respond({ok:false,changed:true});
       return false;
     }
-    chrome.runtime.sendMessage({...message.action, editorTitleId:title.id})
+    ybApi.runtime.sendMessage({...message.action, editorTitleId:title.id})
       .then(respond, () => respond({ok:false}));
     return true;
   });

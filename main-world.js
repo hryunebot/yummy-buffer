@@ -62,7 +62,7 @@
   }
 
   function tune(config, source) {
-    if (!config || typeof config !== "object") return false;
+    if (!config || typeof config !== "object" || config.emeEnabled) return false;
     try {
       for (const [key, value] of Object.entries(TARGET)) config[key] = value;
       tuneFragmentRetries(config);

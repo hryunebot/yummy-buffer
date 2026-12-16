@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
 
   const START_RESERVE = 30;
   const STOP_RESERVE = 12;
@@ -568,7 +569,7 @@
       refresh();
     }, 50);
   }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "class", "disabled", "aria-disabled"] });
-  chrome.storage.local.get({ prefetchNext: true, prefetchCount: 1, compactMode: false, slowNetwork: true }).then(settings => {
+  ybApi.storage.local.get({ prefetchNext: true, prefetchCount: 1, compactMode: false, slowNetwork: true }).then(settings => {
     const { prefetchNext, compactMode } = settings;
     setSlowNetwork(settings.slowNetwork);
     prefetchCount = depth(settings.prefetchCount);
@@ -576,7 +577,7 @@
     compact = compactMode === true;
     refresh();
   });
-  chrome.storage.onChanged.addListener((changes, area) => {
+  ybApi.storage.onChanged.addListener((changes, area) => {
     if (area !== "local" || (!changes.prefetchNext && !changes.prefetchCount && !changes.compactMode && !changes.slowNetwork)) return;
     if (changes.prefetchCount) prefetchCount = depth(changes.prefetchCount.newValue);
     if (changes.slowNetwork) setSlowNetwork(changes.slowNetwork.newValue);

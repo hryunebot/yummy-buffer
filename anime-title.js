@@ -1,13 +1,14 @@
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
 
   const { identity, prefix, labels, oldSiteOrigin, oldSiteMirrorOrigin } = globalThis.YummyAnimeList;
-  if (location.protocol === "chrome-extension:") {
+  if (location.origin === new URL(ybApi.runtime.getURL("popup.html")).origin) {
     if (location.pathname !== "/popup.html") return;
     // Only query a registered top-frame responder. No script is injected into
     // the current page on opening this menu.
     globalThis.YBPopupTitle = async tabId => {
-      const request = action => chrome.tabs.sendMessage(tabId,
+      const request = action => ybApi.tabs.sendMessage(tabId,
         {type:"yb:list-editor",...action}, {frameId:0});
       const info = await request({});
       const title = info?.ok && identity(info.url);
@@ -25,7 +26,7 @@
   function render(title, popup) {
     if (location.origin === oldSiteMirrorOrigin) {
       const syncOnVisit = () => {
-        if (chrome.runtime?.id) chrome.runtime.sendMessage({ type: "anime:visit" }).catch(() => {});
+        if (ybApi.runtime?.id) ybApi.runtime.sendMessage({ type: "anime:visit" }).catch(() => {});
       };
       syncOnVisit();
       window.addEventListener("online", syncOnVisit);
@@ -182,13 +183,13 @@
 
     setBusy(true);
     let recordChanged = false;
-    chrome.storage.onChanged.addListener((changes, area) => {
+    ybApi.storage.onChanged.addListener((changes, area) => {
       if (area === "local" && changes.compactMode) compact(changes.compactMode.newValue === true);
       if (area !== "local" || !changes[recordKey]) return;
       recordChanged = true;
       showRecord(changes[recordKey].newValue);
     });
-    chrome.storage.local.get([recordKey, "compactMode"]).then(data => {
+    ybApi.storage.local.get([recordKey, "compactMode"]).then(data => {
       compact(data.compactMode === true);
       if (!recordChanged) showRecord(data[recordKey]);
     }).catch(() => {}).finally(() => setBusy(false));
@@ -217,7 +218,7 @@
     }
 
     function checkContext() {
-      if (chrome.runtime?.id) return true;
+      if (ybApi.runtime?.id) return true;
       clearUndo();
       clearTimeout(noticeTimer);
       reload.hidden = false;
@@ -240,13 +241,13 @@
       setBusy(true);
       try {
         const action = { ...message, expectedUpdated: previous?.updated ?? null };
-        const response = await (popup ? popup.send(action) : chrome.runtime.sendMessage(action));
+        const response = await (popup ? popup.send(action) : ybApi.runtime.sendMessage(action));
         if (response?.changed) {
           notify("Сторінка змінилася. Відкрийте меню ще раз.");
           return false;
         }
         if (!response?.ok) {
-          const latest = await chrome.storage.local.get(recordKey);
+          const latest = await ybApi.storage.local.get(recordKey);
           showRecord(latest[recordKey]);
           notify(response?.conflict ? "Запис уже змінено. Перевірте дані й повторіть." : "Не вдалося зберегти. Спробуйте ще раз.");
           return false;

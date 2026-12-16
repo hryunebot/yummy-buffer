@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Yummy Buffer Universal",
-  "version": "3.0.2",
+  "version": "3.1.0",
   "options_ui": {
     "page": "popup.html",
     "open_in_tab": false
@@ -15,7 +15,15 @@
     "https://*/*"
   ],
   "background": {
-    "service_worker": "anime-sync.js"
+    "service_worker": "anime-sync.js",
+    "scripts": [
+      "anime-list.js",
+      "anime-backups.js",
+      "anime-sync.js",
+      "universal-common.js",
+      "universal-hls.js",
+      "universal-worker.js"
+    ]
   },
   "action": {
     "default_title": "Yummy Buffer — налаштування",
@@ -213,5 +221,11 @@
         "title-bridge.js"
       ]
     }
-  ]
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "yummy-buffer-universal@extension.local",
+      "strict_min_version": "153.0"
+    }
+  }
 }

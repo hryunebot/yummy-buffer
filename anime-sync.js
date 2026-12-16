@@ -1,5 +1,6 @@
-importScripts("anime-list.js");
-importScripts("anime-backups.js");
+const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
+// Chromium uses a worker. Firefox loads the same files in manifest order on an event page.
+if (typeof importScripts === "function") importScripts("anime-list.js", "anime-backups.js");
 
 const { prefix, labels, idPattern, identity, destination, entries, scopeOf, oldSiteOrigin, oldSiteMirrorOrigin,
   isReadKey, isWriteKey } = globalThis.YummyAnimeList;
@@ -29,13 +30,13 @@ async function saveListChanges(data, changes, restoring = false) {
   let copies = data["anime:backups"];
   if (restoring) copies = await backup.checkpoint(data);
   else if (!copies) copies = await backup.checkpoint(data).catch(() => []);
-  await chrome.storage.local.set(changes);
+  await ybApi.storage.local.set(changes);
   await backup.checkpoint({ ...data, ...changes, "anime:backups": copies }).catch(() => {});
 }
 
-chrome.runtime.onInstalled?.addListener(() => {
+ybApi.runtime.onInstalled?.addListener(() => {
   updateLocal(async () => {
-    await globalThis.YummyBackups.checkpoint(await chrome.storage.local.get(null));
+    await globalThis.YummyBackups.checkpoint(await ybApi.storage.local.get(null));
   }).catch(() => {});
 });
 
@@ -62,13 +63,13 @@ function itemKey(base, scope, id) {
 }
 
 async function currentSettings() {
-  return (await chrome.storage.local.get(SETTINGS))[SETTINGS];
+  return (await ybApi.storage.local.get(SETTINGS))[SETTINGS];
 }
 
 async function hostAllowed(origin) {
   const server = destination(origin);
   return server?.origin === origin &&
-    await chrome.permissions.contains({ origins: [server.permission] });
+    await ybApi.permissions.contains({ origins: [server.permission] });
 }
 
 async function request(origin, path, { key, method = "GET", items } = {}, signal) {
@@ -87,7 +88,7 @@ async function request(origin, path, { key, method = "GET", items } = {}, signal
 
 async function setStatus(settings, changes) {
   if (sameSession(settings, await currentSettings())) {
-    await chrome.storage.local.set({ [STATUS]: { session: settings.session, ...changes } });
+    await ybApi.storage.local.set({ [STATUS]: { session: settings.session, ...changes } });
   }
 }
 
@@ -122,7 +123,7 @@ async function verifySettings(settings) {
     // Legacy data stays local until the owner explicitly transfers it.
     const saved = await updateLocal(async () => {
       if (!sameSession(settings, await currentSettings())) return false;
-      await chrome.storage.local.set({ [SETTINGS]: verified });
+      await ybApi.storage.local.set({ [SETTINGS]: verified });
       return true;
     });
     if (!saved) return null;
@@ -140,7 +141,7 @@ async function applyAcknowledgments(batch, scope, settings, result) {
   const errors = new Map(result.errors.map(error => [error.i, error.error]));
   return updateLocal(async () => {
     if (!sameSession(settings, await currentSettings())) return false;
-    const data = await chrome.storage.local.get(null);
+    const data = await ybApi.storage.local.get(null);
     const changes = {};
     const remove = [];
     let handled = 0;
@@ -154,8 +155,8 @@ async function applyAcknowledgments(batch, scope, settings, result) {
       };
       remove.push(key);
     });
-    await chrome.storage.local.set(changes);
-    await chrome.storage.local.remove(remove);
+    await ybApi.storage.local.set(changes);
+    await ybApi.storage.local.remove(remove);
     return handled === batch.length;
   });
 }
@@ -194,14 +195,14 @@ function safeRemote(item, scope) {
 async function pullChanges(settings) {
   const scope = scopeOf(settings);
   const cursorKey = CURSOR + scope;
-  const cursor = (await chrome.storage.local.get(cursorKey))[cursorKey];
+  const cursor = (await ybApi.storage.local.get(cursorKey))[cursorKey];
   const since = cursor?.list === settings.list ? Math.max(0, cursor.now - 60000) : 0;
   const response = await callServer("/v1/titles?since=" + since, settings);
   const result = response?.body;
   if (!response?.ok || result.list !== settings.list ||
       !Array.isArray(result.items) || !Number.isSafeInteger(result.now)) return false;
   return updateLocal(async () => {
-    const latest = await chrome.storage.local.get(null);
+    const latest = await ybApi.storage.local.get(null);
     if (!sameSession(settings, latest[SETTINGS])) return false;
     const changes = { [cursorKey]: { list: settings.list, now: result.now } };
     for (const item of result.items) {
@@ -218,19 +219,19 @@ async function pullChanges(settings) {
       changes[key] = remote;
     }
     if (Object.keys(changes).length > 1) await saveListChanges(latest, changes);
-    else await chrome.storage.local.set(changes);
+    else await ybApi.storage.local.set(changes);
     return true;
   });
 }
 
 async function syncOnce() {
   if (changingConnection) return false;
-  const snapshot = await chrome.storage.local.get([SETTINGS, STATUS]);
+  const snapshot = await ybApi.storage.local.get([SETTINGS, STATUS]);
   const settings = snapshot[SETTINGS];
   if (!isWriteKey(settings?.key) || (snapshot[STATUS]?.session === settings.session && snapshot[STATUS].blocked)) return false;
   const verified = await verifySettings(settings);
   if (!verified || changingConnection) return false;
-  if (!(await sendPending(await chrome.storage.local.get(null), verified)) || changingConnection) return false;
+  if (!(await sendPending(await ybApi.storage.local.get(null), verified)) || changingConnection) return false;
   const pulled = await pullChanges(verified);
   if (pulled) await setStatus(verified, { synced: true });
   return pulled;
@@ -260,7 +261,7 @@ function validRating(rating) {
 
 async function saveRecord(message, title) {
   const key = prefix + title.id;
-  const data = await chrome.storage.local.get(null);
+  const data = await ybApi.storage.local.get(null);
   const previous = data[key];
   if (message.expectedUpdated !== undefined && (previous?.updated ?? null) !== message.expectedUpdated) {
     return false;
@@ -294,7 +295,7 @@ async function saveRecord(message, title) {
 async function restoreBackup(message) {
   if (!Number.isSafeInteger(message.id) || message.id < 1) return { ok: false };
   const backup = globalThis.YummyBackups;
-  const data = await chrome.storage.local.get(null);
+  const data = await ybApi.storage.local.get(null);
   const records = await backup.read(data, message.id);
   const scope = scopeOf(data[SETTINGS]);
   if (!records || scope !== message.scope) return { ok: false };
@@ -326,7 +327,7 @@ async function connect(message) {
   const next = { origin: server.origin, key: message.key, list: result.body.list,
     maxTitles: result.body.max_titles, session: crypto.randomUUID() };
   if (!scopeOf(next)) return { ok: false, error: "wrong_list" };
-  await updateLocal(() => chrome.storage.local.set({ [SETTINGS]: next, [STATUS]: { session: next.session } }));
+  await updateLocal(() => ybApi.storage.local.set({ [SETTINGS]: next, [STATUS]: { session: next.session } }));
   return { ok: true };
 }
 
@@ -339,14 +340,14 @@ async function create(message) {
   const next = { origin: server.origin, key, list, maxTitles, session: crypto.randomUUID() };
   const scope = scopeOf(next);
   if (!scope || !isWriteKey(key) || !isReadKey(readKey)) return { ok: false, error: "bad_response" };
-  await updateLocal(() => chrome.storage.local.set({ [SETTINGS]: next, [READ_KEY + scope]: readKey,
+  await updateLocal(() => ybApi.storage.local.set({ [SETTINGS]: next, [READ_KEY + scope]: readKey,
     [STATUS]: { session: next.session } }));
   return { ok: true };
 }
 
 async function enqueueTransfer(message) {
   return updateLocal(async () => {
-    const data = await chrome.storage.local.get(null);
+    const data = await ybApi.storage.local.get(null);
     const settings = data[SETTINGS];
     const scope = scopeOf(settings);
     if (!scope || message.list !== settings.list || message.session !== settings.session) {
@@ -361,7 +362,7 @@ async function enqueueTransfer(message) {
       changes[itemKey(PENDING, scope, record.id)] = wireRecord(record);
       changes[prefix + record.id] = { ...record, scope };
     }
-    await chrome.storage.local.set(changes);
+    await ybApi.storage.local.set(changes);
     return { ok: true };
   });
 }
@@ -372,12 +373,12 @@ async function forgetConnection(settings, removeServerData) {
     const keys = [SETTINGS, STATUS];
     if (removeServerData) {
       const scope = scopeOf(settings);
-      const data = await chrome.storage.local.get(null);
+      const data = await ybApi.storage.local.get(null);
       keys.push(READ_KEY + scope, CURSOR + scope);
       keys.push(...Object.keys(data).filter(key =>
         key.startsWith(PENDING + scope + ":") || key.startsWith(ACK + scope + ":")));
     }
-    await chrome.storage.local.remove(keys);
+    await ybApi.storage.local.remove(keys);
     return { ok: true };
   });
 }
@@ -401,15 +402,15 @@ async function checkKey() {
   return { ok: true };
 }
 
-chrome.storage.onChanged.addListener((changes, area) => {
+ybApi.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes[SETTINGS] &&
       !sameSession(changes[SETTINGS].oldValue, changes[SETTINGS].newValue)) {
     for (const controller of activeRequests) controller.abort();
   }
 });
 
-chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (sender.id !== chrome.runtime.id) return false;
+ybApi.runtime.onMessage.addListener((message, sender, respond) => {
+  if (sender.id !== ybApi.runtime.id) return false;
   if (sender.frameId === 0 && ["anime:save", "anime:delete", "anime:rate"].includes(message?.type)) {
     const title = identity(sender.url);
     if (!title || (message.editorTitleId !== undefined && title.id !== message.editorTitleId)) return false;
@@ -426,12 +427,12 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       return true;
     }
   }
-  if (sender.url !== chrome.runtime.getURL("popup.html")) return false;
+  if (sender.url !== ybApi.runtime.getURL("popup.html")) return false;
 
   if (message?.type === "anime:backups") {
     updateLocal(async () => {
       const backup = globalThis.YummyBackups;
-      return { ok: true, copies: await backup.list(await chrome.storage.local.get(null)) };
+      return { ok: true, copies: await backup.list(await ybApi.storage.local.get(null)) };
     }).then(respond, () => respond({ ok: false }));
     return true;
   }
@@ -464,4 +465,4 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   return true;
 });
 
-if (chrome.scripting?.registerContentScripts) importScripts("universal-worker.js");
+if (typeof importScripts === "function" && ybApi.scripting?.registerContentScripts) importScripts("universal-worker.js");

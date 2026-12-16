@@ -16,6 +16,9 @@ function ybStartHlsV3() {
   const attrs = ["ybDiskState","ybDiskSeconds","ybDiskTarget","ybDiskReason","ybCacheHits"];
   const clearDisk = v => { for (const k of attrs) delete v.dataset[k]; };
   let disabled = false, current, dbPromise;
+  // A third-party frame may expose Web Locks but reject its operations.
+  const foreignFrame = window.top && window.top!==window && (!location.ancestorOrigins?.length ||
+    Array.from(location.ancestorOrigins).some(origin=>origin!==location.origin));
   const alive = s => !disabled && current === s && s.hls.media === s.video &&
     s.hls.url===s.url && detailsOf(s.hls)===s.details && suitable(s.video,s.hls);
   const valid = job => {
@@ -33,9 +36,10 @@ function ybStartHlsV3() {
   }
   function database() {
     if (dbPromise) return dbPromise;
-    return dbPromise = new Promise((resolve,reject)=>{
+    const opening = new Promise((resolve,reject)=>{
       const request=indexedDB.open("yummy-buffer-universal",1);
       request.onupgradeneeded=()=>{
+        if(disabled || dbPromise!==opening){request.transaction.abort();return;}
         const db=request.result;
         db.createObjectStore("content");
         db.createObjectStore("entries").createIndex("time","time");
@@ -43,12 +47,16 @@ function ybStartHlsV3() {
       };
       request.onsuccess=()=>{
         const db=request.result;
-        if (disabled) {db.close();reject(new Error("closed"));return;}
-        db.onversionchange=()=>{db.close();dbPromise=null;};
+        // A previously blocked open may finish after a manual retry.
+        if (disabled || dbPromise!==opening) {db.close();reject(new Error("closed"));return;}
+        db.onversionchange=db.onclose=()=>{db.close();if(dbPromise===opening)dbPromise=null;};
         resolve(db);
       };
       request.onerror=request.onblocked=()=>reject(new Error("storage"));
     });
+    dbPromise=opening;
+    opening.catch(()=>{if(dbPromise===opening)dbPromise=null;});
+    return opening;
   }
   async function read(key) {
     const db=await database();
@@ -77,8 +85,9 @@ function ybStartHlsV3() {
     const pinned=new Set(own), blocked=new Set();
     try {
       const locks=await navigator.locks?.query();
+      if(foreignFrame && (!locks || !job.release)) throw new Error("storage");
       for(const l of locks?.held||[]) if(l.name.startsWith("yb3:")) pinned.add(l.name.slice(4));
-    } catch (_) {}
+    } catch (error) { if(foreignFrame)throw error; }
     if (!valid(job)) return;
     return new Promise((resolve,reject)=>{
       const tx=db.transaction(["content","entries","state"],"readwrite");
@@ -268,7 +277,22 @@ function ybStartHlsV3() {
     const keys=job.items.map(i=>[i.raw,i.duration,i.context.frag.sn]);
     job.id=await digest(JSON.stringify([job.url||s.url,job.duration,keys]));
     if (!valid(job)) return;
-    navigator.locks?.request("yb3:"+job.id,{mode:"shared"},()=>
+    if(foreignFrame){
+      // Wait for both permission to inspect pins and our own pin before
+      // exposing keys to the foreground loader or opening persistent storage.
+      const locks=navigator.locks;
+      if(!locks?.request || !locks.query)throw new Error("storage");
+      await locks.query();
+      if(!valid(job))return;
+      await new Promise((resolve,reject)=>{
+        locks.request("yb3:"+job.id,{mode:"shared",ifAvailable:true},lock=>{
+          if(!lock)throw new Error("storage");
+          if(!valid(job))return;
+          return new Promise(release=>{job.release=release;resolve();});
+        }).then(resolve,reject);
+      });
+      if(!valid(job))return;
+    } else navigator.locks?.request("yb3:"+job.id,{mode:"shared"},()=>
       valid(job)?new Promise(resolve=>job.release=resolve):undefined).catch(()=>{});
     await Promise.all(job.items.map(async item=>{item.key=await digest(job.id+item.raw);}));
     if (!valid(job))return;
@@ -379,7 +403,8 @@ function ybStartHlsV3() {
           try{this.delegate.load(context,valid(job) && slow(s)?slowOptions(options,false):options,forwarded);}
           catch(e){done();throw e;}
         };
-        if(!item.key || (job.prepared && !item.done))return network();
+        if(!item.key || (job.prepared && !item.done) ||
+           (foreignFrame && (!job.release || (!job.prepared && job.state==="failed"))))return network();
         const finish=data=>{
           if(!this.stopRead)return;
           this.stopRead();
@@ -586,7 +611,9 @@ function ybStartHlsV3() {
       const held=new Set(locks.held.map(l=>l.name));
       if(valid(job) && job.pending===pending && job.state==="failed" &&
           [...pending.blocked].some(id=>!held.has("yb3:"+id)))publish(job,"waiting");
-    }catch(_){}
+    }catch(error){
+      if(foreignFrame && job.pending===pending && job.state==="failed")fail(job,error);
+    }
   }
   function drive(job) {
     // The same scheduler drives first attempts and retries. No delayed
@@ -611,11 +638,14 @@ function ybStartHlsV3() {
     if(job.task || job.starting || job.state!=="waiting" || performance.now()<job.delayUntil)return;
     if(job.next && !job.items){parseNext(job).catch(e=>fail(job,e));return;}
     if(!job.prepared)return;
-    if(!navigator.locks?.request){fill(job);return;}
+    if(!foreignFrame && !navigator.locks?.request){fill(job);return;}
     // One background fill per media identity across tabs. A waiting tab
     // checks the index again after acquiring the lock, without redownloading.
     job.starting=true;
-    navigator.locks.request("yb3-fill:"+job.id,{ifAvailable:true},async lock=>{
+    startFill(job).catch(e=>fail(job,e)).finally(()=>{job.starting=false;});
+  }
+  async function startFill(job) {
+    return navigator.locks.request("yb3-fill:"+job.id,{ifAvailable:true},async lock=>{
       if(!valid(job))return;
       if(!lock){job.delayUntil=performance.now()+1500;job.rescan=true;return;}
       if(job.rescan) {
@@ -625,7 +655,7 @@ function ybStartHlsV3() {
         job.rescan=false;
       }
       if(valid(job) && job.state==="waiting" && idle(job.session))await fill(job);
-    }).catch(e=>fail(job,e)).finally(()=>{job.starting=false;});
+    });
   }
 
   function patch(Hls) {

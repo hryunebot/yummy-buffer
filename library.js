@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
 
   const { entries, identity, labels, prefix, oldSiteOrigin, oldSiteMirrorOrigin, readProgress } = globalThis.YummyAnimeList;
   const { cachePrefix, parse: parseEpisodes, posterUrl, mergeCard } = globalThis.YummyAnimeEpisodes;
@@ -291,7 +292,7 @@
     if (!rows || lastUpdateCheck !== now) return;
     todayUpdates = combineUpdates([...todayUpdates.values(), ...rows], Date.now());
     renderList();
-    await chrome.storage.local.set({ [updatesKey]: { checkedAt: now, rows: [...todayUpdates.values()] } });
+    await ybApi.storage.local.set({ [updatesKey]: { checkedAt: now, rows: [...todayUpdates.values()] } });
   }
 
   async function refreshEpisodes() {
@@ -326,7 +327,7 @@
         if (Object.keys(updates).length) {
           renderList();
           renderContinue();
-          await chrome.storage.local.set(updates).catch(() => {});
+          await ybApi.storage.local.set(updates).catch(() => {});
         }
       }
     } finally {
@@ -344,7 +345,7 @@
   async function load() {
     const revision = ++loadRevision;
     try {
-      const data = await chrome.storage.local.get(null);
+      const data = await ybApi.storage.local.get(null);
       if (revision !== loadRevision) return;
       records = entries(data).filter(record => record && !record.deleted && typeof record.title === "string")
         .map(record => {
@@ -376,7 +377,7 @@
   newEpisodesOnly.addEventListener("change", renderList);
   document.addEventListener("visibilitychange", refresh);
   setInterval(refresh, 60000);
-  chrome.storage.onChanged.addListener((changes, area) => {
+  ybApi.storage.onChanged.addListener((changes, area) => {
     if (area === "local" && Object.keys(changes).some(key =>
       key === updatesKey || [prefix, progressPrefix, cachePrefix].some(start => key.startsWith(start)))) {
       load();

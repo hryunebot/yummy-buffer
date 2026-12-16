@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
   const site = globalThis.YummySite;
   const seen = new WeakSet();
   const videos = new Set();
@@ -28,7 +29,7 @@
       document.dispatchEvent(new Event("yb-cache-budget"));
     }
     const defaults = {cacheLimitMiB:2048,slowNetwork:true};
-    chrome.storage.onChanged.addListener((diff,area) => {
+    ybApi.storage.onChanged.addListener((diff,area) => {
       if (area !== "local") return;
       for (const key of Object.keys(defaults)) {
         if (!diff[key]) continue;
@@ -36,18 +37,17 @@
         apply(key,diff[key].newValue);
       }
     });
-    chrome.storage.local.get(defaults, data => {
-      if (chrome.runtime?.lastError) return;
+    ybApi.storage.local.get(defaults).then(data => {
       for (const key of Object.keys(defaults)) if (!updated.has(key)) apply(key,data[key]);
-    });
+    }).catch(() => {});
   }
   const preferences = { showCounter: true, autoHideCounter: true, showTimeline: true, recoverVideo: true,
     cacheFullEpisode: true };
   const COUNTER_DELAY = 3000;
   if (window === window.top && location.origin === "https://old.yummyani.me") {
-    chrome.runtime.sendMessage({ type: "anime:visit" }).catch(() => {});
+    ybApi.runtime.sendMessage({ type: "anime:visit" }).catch(() => {});
     window.addEventListener("online", () => {
-      if (chrome.runtime?.id) chrome.runtime.sendMessage({ type: "anime:visit" }).catch(() => {});
+      if (ybApi.runtime?.id) ybApi.runtime.sendMessage({ type: "anime:visit" }).catch(() => {});
     });
   }
   const frameWatchers = new WeakMap();
@@ -729,14 +729,14 @@
     view.disk.style.color = diskFailed ? "#ffc8a3" : "#87e8c1";
     if (diskText && confirmed) details.push(`Ціль у пам’яті ${format(targetSeconds)}`);
     if (cacheBytes !== null) details.push(`Увесь кеш ${(Number(cacheBytes) / 1048576).toFixed(1)} МіБ`);
-    if (cacheStatus === "quota") details.push("Диск заповнений");
+    if (cacheStatus === "quota") details.push("Вичерпано квоту сховища браузера");
     if (cacheStatus === "error") details.push("Помилка запису кешу");
     const recoveries = frameWatchers.get(video)?.attempts;
     if (recoveries) details.push(`Спроб відновлення: ${recoveries}`);
     const preparedHits = Number(root.getAttribute("data-yb-prefetched-hits"));
     if (preparedHits > 0) details.push(`Із підготовленого кешу: ${preparedHits}`);
     const target = !external || confirmed ? ` з ${format(targetSeconds)}` : "";
-    const issue = cacheIssue ? (cacheStatus === "quota" ? "диск заповнений" : "помилка кешу") : status.label;
+    const issue = cacheIssue ? (cacheStatus === "quota" ? "вичерпано квоту сховища браузера" : "помилка кешу") : status.label;
     const reserve = external ? "Запас" : "Запас у пам’яті";
     view.summary.textContent = `${reserve} ${format(ahead)}${diskText ? "" : target}` +
       (!diskText || needsAttention ? " · " + issue : "");
@@ -750,11 +750,11 @@
     view.details.textContent = details.join(" · ");
   }
 
-  chrome.storage.local.get(preferences, values => {
+  ybApi.storage.local.get(preferences).then(values => {
     for (const key of Object.keys(preferences)) preferences[key] = values[key] !== false;
     scheduleUpdate();
-  });
-  chrome.storage.onChanged.addListener((changes, area) => {
+  }).catch(() => {});
+  ybApi.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
     for (const key of Object.keys(preferences)) {
       if (changes[key]) preferences[key] = changes[key].newValue !== false;

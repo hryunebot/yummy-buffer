@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
 
   const { entries } = globalThis.YummyAnimeList;
   const key = "anime:backups";
@@ -37,8 +38,8 @@
     copies.unshift({ ...current, id, created });
     copies.splice(limit);
     // Leave room for playback and sync even on profiles near the storage quota.
-    const storage = chrome.storage.local;
-    if (storage.getBytesInUse) {
+    const storage = ybApi.storage.local;
+    if (storage.getBytesInUse && Number.isFinite(storage.QUOTA_BYTES)) {
       const total = await storage.getBytesInUse(null);
       const used = total - await storage.getBytesInUse(key);
       const available = storage.QUOTA_BYTES - used - 512 * 1024;

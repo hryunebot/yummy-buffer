@@ -1,12 +1,13 @@
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
   const site=globalThis.YummySite, list=globalThis.YummyAnimeList;
   if(!site?.inline || !list) return;
   const title=list.identity(top.location.href);
   if (!title) return;
   const key="anime:progress:"+title.id;
   let ready=false, pending=null, tried=false, previous=0, last=0, changed="", current=null, until=0;
-  chrome.storage.local.get(key).then(data=>{
+  ybApi.storage.local.get(key).then(data=>{
     const saved=data[key];
     if (new URL(top.location.href).searchParams.get("ybResume")==="1" && saved?.player===site.name &&
         list.identity(saved.url)?.id===title.id && Number.isFinite(saved.time) && saved.time>=0) {
@@ -15,7 +16,7 @@
     }
   }).finally(()=>{ready=true;});
   function report(v,flush=false) {
-    if (!ready || !chrome.runtime?.id || !v?.isConnected || !site.eligible(v) ||
+    if (!ready || !ybApi.runtime?.id || !v?.isConnected || !site.eligible(v) ||
         list.identity(top.location.href)?.id!==title.id) return;
     current=v;
     const {season,episode,voice}=site.selection();
@@ -44,7 +45,7 @@
     last=now;
     previous=v.currentTime;
     const heading=top.document.querySelector('h1,[itemprop="name"]')?.textContent.trim();
-    chrome.storage.local.set({[key]:{title:(heading||top.document.title).slice(0,180),url:title.url,
+    ybApi.storage.local.set({[key]:{title:(heading||top.document.title).slice(0,180),url:title.url,
       origin:location.origin,episode,season,voice,player:site.name,time:v.ended?0:v.currentTime,
       duration:v.duration,updated:now}}).catch(()=>{});
   }

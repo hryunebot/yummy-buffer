@@ -1,10 +1,12 @@
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
   const once = !!globalThis.__yb3once;
   delete globalThis.__yb3once;
   const {host,valid,clean,key} = YBUniversal;
   const here = host(location.href);
-  const ancestors = [...location.ancestorOrigins].map(host);
+  const origins = Array.from(location.ancestorOrigins || []);
+  const ancestors = origins.map(host);
   const old = globalThis.__yb3session;
   if (old) { old.sync(); return; }
   const mainOff = () => document.dispatchEvent(new Event("yb-universal-off"));
@@ -23,7 +25,7 @@
   };
   let options, timer, state, lastMove = performance.now(), panel, badge, line, resume, info, retry;
   let revision = 0, videos = [], scanAt = -Infinity, nextFrame = 0;
-  const positionEnabled = () => !!chrome.runtime?.id && !session.once && options["yb3:remember"] && !chrome.extension.inIncognitoContext;
+  const positionEnabled = () => !!ybApi.runtime?.id && !session.once && options["yb3:remember"] && !ybApi.extension.inIncognitoContext;
   const visible = (v,r) => r.width >= 160 && r.height >= 90 && r.bottom > 0 && r.right > 0 &&
     r.left < innerWidth && r.top < innerHeight && v.checkVisibility?.({opacityProperty:true,visibilityProperty:true}) !== false;
   function scan() {
@@ -96,10 +98,10 @@
   async function position(s) {
     if (!positionEnabled()) return;
     const src=s.v.currentSrc;
-    const raw=[...location.ancestorOrigins,s.url,src.startsWith("blob:")?"mse":src,Math.round(s.v.duration)].join("\n");
+    const raw=[...origins,s.url,src.startsWith("blob:")?"mse":src,Math.round(s.v.duration)].join("\n");
     const hash=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(raw));
     const id="yb3:pos:"+Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,"0")).join("");
-    const item=(await chrome.storage.local.get(id))[id];
+    const item=(await ybApi.storage.local.get(id))[id];
     if (s!==state || !positionEnabled()) return;
     s.id=id;
     if (item && item.time > 5 && item.time < s.v.duration-5 && Math.abs(item.length-s.v.duration)<1 &&
@@ -111,17 +113,17 @@
     if (!Number.isFinite(length) || !Number.isFinite(time) || !force && now-s.saved<10000) return;
     s.saved=now;
     if (Math.abs(s.length-length)>1) return;
-    if (s.v.ended || length-time<5) return chrome.storage.local.remove(s.id);
+    if (s.v.ended || length-time<5) return ybApi.storage.local.remove(s.id);
     if (time<5) return;
-    await chrome.storage.local.set({[s.id]:{time,length,updated:now}});
+    await ybApi.storage.local.set({[s.id]:{time,length,updated:now}});
     if (s.trimmed) return;
     s.trimmed=true;
-    const keys=chrome.storage.local.getKeys ? (await chrome.storage.local.getKeys()).filter(k=>k.startsWith("yb3:pos:")) : null;
+    const keys=ybApi.storage.local.getKeys ? (await ybApi.storage.local.getKeys()).filter(k=>k.startsWith("yb3:pos:")) : null;
     if (keys && keys.length<=80) return;
-    const data=await chrome.storage.local.get(keys);
+    const data=await ybApi.storage.local.get(keys);
     const stale=Object.keys(data).filter(k=>k.startsWith("yb3:pos:"))
       .sort((a,b)=>data[b].updated-data[a].updated).slice(80);
-    if (stale.length) await chrome.storage.local.remove(stale);
+    if (stale.length) await ybApi.storage.local.remove(stale);
   }
   function move(s,t) {
     if (!Number.isFinite(t) || t<0 || t>=s.v.duration) return;
@@ -175,7 +177,7 @@
     // Only one explicit media successor on the same origin. No page traversal,
     // following pagination, or deriving URLs from numbers in the current one.
     if (!options.prefetchNext || session.once || !s.started || navigator.connection?.saveData ||
-        chrome.extension.inIncognitoContext) {
+        ybApi.extension.inIncognitoContext) {
       s.checked=0;s.target=null;
     } else if (!s.checked || performance.now()-s.checked>=2500) {
       s.checked=performance.now();
@@ -277,7 +279,7 @@
   }
   function tick() {
     if (life.signal.aborted || !options) return;
-    if (!chrome.runtime?.id) return stop();
+    if (!ybApi.runtime?.id) return stop();
     const v=choose();
     if (state && (v!==state.v || state.url!==location.href || state.src!==v.currentSrc || Math.abs(state.length-v.duration)>1)) unbind();
     if (!v) return;
@@ -291,7 +293,7 @@
       if (pos>15) s.resume=null;
       save(s).catch(()=>{});
     }
-    const disk=!session.once && options.cacheFullEpisode && !navigator.connection?.saveData && !chrome.extension.inIncognitoContext;
+    const disk=!session.once && options.cacheFullEpisode && !navigator.connection?.saveData && !ybApi.extension.inIncognitoContext;
     const full=pos+around.ahead >= v.duration-0.2;
     const gentle=options.slowNetwork !== false;
     const run=disk && !document.hidden && !v.seeking && s.started && !v.ended &&
@@ -315,7 +317,7 @@
   function stop() {
     if (life.signal.aborted) return;
     life.abort();clearInterval(timer);cancelAnimationFrame(nextFrame);unbind();
-    try { chrome.storage.onChanged.removeListener(change); chrome.runtime.onMessage.removeListener(message); } catch {}
+    try { ybApi.storage.onChanged.removeListener(change); ybApi.runtime.onMessage.removeListener(message); } catch {}
     delete globalThis.__yb3session;
     mainOff();
   }
@@ -325,13 +327,13 @@
     if (Object.keys(diff).some(k=>Object.hasOwn(defaults,k))) sync();
   }
   function message(m,sender,reply) {
-    if (m?.type==="yb3:stop" && session.once && sender.id===chrome.runtime.id) {stop();reply(true);}
+    if (m?.type==="yb3:stop" && session.once && sender.id===ybApi.runtime.id) {stop();reply(true);}
     return false;
   }
   async function sync() {
     const n=++revision;
     try {
-      const values=await chrome.storage.local.get(defaults);
+      const values=await ybApi.storage.local.get(defaults);
       if (n!==revision || life.signal.aborted) return;
       if (allowed(clean(values[key]))) session.once=false;
       else if (!session.once) return stop();
@@ -341,7 +343,7 @@
         if (state && positionEnabled() && !state.id) position(state).catch(()=>{});
         tick();return;
       }
-      if (ancestors.some(h=>h!==here)) chrome.runtime.sendMessage({type:"yb3:embed",parents:ancestors}).catch(()=>{});
+      if (ancestors.some(h=>h!==here)) ybApi.runtime.sendMessage({type:"yb3:embed",parents:ancestors}).catch(()=>{});
       on(document,"encrypted",e=>{protectedMedia.add(e.target);tick();});
       on(document,"emptied",e=>{protectedMedia.delete(e.target);scanAt=-Infinity;});
       on(document,"loadedmetadata",()=>{scanAt=-Infinity;});
@@ -362,7 +364,7 @@
       timer=setInterval(tick,350);tick();
     } catch {stop();}
   }
-  chrome.storage.onChanged.addListener(change);
-  chrome.runtime.onMessage.addListener(message);
+  ybApi.storage.onChanged.addListener(change);
+  ybApi.runtime.onMessage.addListener(message);
   sync();
 })();

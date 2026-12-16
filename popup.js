@@ -1,26 +1,31 @@
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
   const defaults = { showCounter: true, autoHideCounter: true, showTimeline: true, recoverVideo: true,
     slowNetwork: true, cacheFullEpisode: true, prefetchNext: true, compactMode: false };
   const status = document.getElementById("status");
-  chrome.storage.local.get(defaults, values => {
+  ybApi.storage.local.get(defaults).then(values => {
     for (const key of Object.keys(defaults)) {
       const checkbox = document.getElementById(key);
       if (!checkbox) continue;
       checkbox.checked = values[key] === true;
-      checkbox.addEventListener("change", () => {
-        chrome.storage.local.set({ [key]: checkbox.checked }, () => {
-          const failed = chrome.runtime.lastError;
-          if (failed) checkbox.checked = !checkbox.checked;
-          status.textContent = failed ? "Не вдалося зберегти налаштування" : "Збережено";
-        });
+      checkbox.addEventListener("change", async () => {
+        checkbox.disabled = true;
+        try {
+          await ybApi.storage.local.set({ [key]: checkbox.checked });
+          status.textContent = "Збережено";
+        } catch {
+          checkbox.checked = !checkbox.checked;
+          status.textContent = "Не вдалося зберегти налаштування";
+        } finally { checkbox.disabled = false; }
       });
     }
-  });
+  }).catch(() => { status.textContent = "Не вдалося прочитати налаштування"; });
 })();
 
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
   const select = document.getElementById("cacheLimitMiB");
   if (!select?.options) return;
   const status = document.getElementById("cacheLimitNote");
@@ -35,7 +40,7 @@
     const previous = saved;
     select.disabled = true;
     try {
-      await chrome.storage.local.set({cacheLimitMiB:next});
+      await ybApi.storage.local.set({cacheLimitMiB:next});
       display(next);
       status.textContent = next < previous
         ? "Збережено. Кеш зменшиться під час наступних записів."
@@ -45,12 +50,12 @@
       status.textContent = "Не вдалося змінити ліміт. Спробуйте ще раз.";
     } finally { select.disabled = false; }
   });
-  chrome.storage.onChanged.addListener((diff,area) => {
+  ybApi.storage.onChanged.addListener((diff,area) => {
     if (area !== "local" || !diff.cacheLimitMiB) return;
     changed = true;
     display(diff.cacheLimitMiB.newValue);
   });
-  chrome.storage.local.get({cacheLimitMiB:2048}).then(data => {
+  ybApi.storage.local.get({cacheLimitMiB:2048}).then(data => {
     if (!changed) display(data.cacheLimitMiB);
     select.disabled = false;
   }).catch(() => { status.textContent = "Не вдалося прочитати ліміт кешу."; });
@@ -58,6 +63,7 @@
 
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
   const select=document.getElementById("prefetchCount");
   if (!select?.options) return;
   const help=document.getElementById("prefetchHint");
@@ -84,20 +90,20 @@
     if (saving || !Number.isInteger(n) || n<1 || n>5) return;
     saving=select.disabled=true;
     try {
-      await chrome.storage.local.set({prefetchCount:n});
+      await ybApi.storage.local.set({prefetchCount:n});
       saved=n;
       document.getElementById("status").textContent="Збережено";
     } catch {
       document.getElementById("status").textContent="Не вдалося змінити кількість серій";
     } finally {saving=false;render();}
   });
-  chrome.storage.onChanged.addListener((changes,area)=>{
+  ybApi.storage.onChanged.addListener((changes,area)=>{
     if (area!=="local")return;
     const patch={};
     for (const k of ["prefetchCount",...inputs]) if (changes[k]) patch[k]=changes[k].newValue;
     if (Object.keys(patch).length) read(patch);
   });
-  chrome.storage.local.get({...values,prefetchCount:1}).then(data=>{
+  ybApi.storage.local.get({...values,prefetchCount:1}).then(data=>{
     loading=false;read(data);
   }).catch(()=>{help.textContent="Не вдалося прочитати налаштування.";});
 })();

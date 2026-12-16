@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const ybApi = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;
 
   const { entries, labels, prefix, destination, defaultServer, isWriteKey, scopeOf, readProgress } = globalThis.YummyAnimeList;
   const form = document.querySelector("#animeSync");
@@ -69,7 +70,7 @@
   }
 
   async function readBackups() {
-    const response = await chrome.runtime.sendMessage({ type: "anime:backups" }).catch(() => null);
+    const response = await ybApi.runtime.sendMessage({ type: "anime:backups" }).catch(() => null);
     const copies = response?.copies ?? [];
     backupList.hidden = restore.hidden = copies.length === 0;
     const formatter = new Intl.DateTimeFormat("uk-UA", { dateStyle: "short", timeStyle: "medium" });
@@ -95,7 +96,7 @@
     if (!id || !window.confirm("Відновити статуси й оцінки з вибраної копії?" + warning)) return;
     restore.disabled = true;
     try {
-      const result = await chrome.runtime.sendMessage({ type: "anime:restore", id, scope: scopeOf(settings) });
+      const result = await ybApi.runtime.sendMessage({ type: "anime:restore", id, scope: scopeOf(settings) });
       if (!result?.ok) throw new Error();
       await readBackups();
       backupStatus.textContent = result.count ? "Відновлено тайтлів — " + result.count : "Список уже відповідає копії.";
@@ -107,7 +108,7 @@
   });
 
   async function render({ resetAddress = false } = {}) {
-    const data = await chrome.storage.local.get(null);
+    const data = await ybApi.storage.local.get(null);
     renderRecent(data);
     settings = data["anime:sync"];
     const scope = scopeOf(settings);
@@ -184,18 +185,18 @@
     const previous = settings && destination(settings.origin);
     let result;
     try {
-      if (target && !(await chrome.permissions.request({ origins: [target.permission] }))) {
+      if (target && !(await ybApi.permissions.request({ origins: [target.permission] }))) {
         result = { ok: false, error: "permission" };
       } else {
-        result = await chrome.runtime.sendMessage(message);
+        result = await ybApi.runtime.sendMessage(message);
       }
       syncStatus.textContent = result?.ok ? success(result) : errors[result?.error] ?? "Не вдалося виконати дію.";
       if (result?.ok) {
         const disconnect = message.type === "anime:disable" || message.type === "anime:delete-list";
         if (previous && (disconnect || (target && previous.permission !== target.permission))) {
-          const domains = (await chrome.storage.local.get("yb3:domains"))?.["yb3:domains"];
+          const domains = (await ybApi.storage.local.get("yb3:domains"))?.["yb3:domains"];
           if (!Array.isArray(domains) || !domains.includes(new URL(previous.permission).hostname)) {
-            await chrome.permissions.remove({ origins: [previous.permission] });
+            await ybApi.permissions.remove({ origins: [previous.permission] });
           }
         }
         if (target) key.value = "";
@@ -258,9 +259,9 @@
   });
 
   render({ resetAddress: true }).catch(() => {});
-  chrome.storage.onChanged.addListener((changes, area) => {
+  ybApi.storage.onChanged.addListener((changes, area) => {
     if (area === "local" && Object.keys(changes).some(key => key.startsWith("anime:progress:"))) {
-      chrome.storage.local.get(null).then(renderRecent).catch(() => {});
+      ybApi.storage.local.get(null).then(renderRecent).catch(() => {});
     }
     if (area === "local" && Object.keys(changes).some(changed =>
       changed.startsWith(prefix) || changed.startsWith("anime:ack:") ||

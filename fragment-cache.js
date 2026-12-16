@@ -106,7 +106,9 @@
   }
 
   function openDatabase() {
-    return database ??= new Promise((resolve, reject) => {
+    if (database) return database;
+    let blocked = false;
+    const pending = new Promise((resolve, reject) => {
       const request = indexedDB.open("yummy-buffer-fragments", 3);
       request.onupgradeneeded = event => {
         const db = request.result;
@@ -136,17 +138,20 @@
         }
       };
       request.onsuccess = () => {
+        if (blocked) { request.result.close(); return; }
+        request.result.onclose = () => { if (database === pending) database = null; };
         request.result.onversionchange = () => {
           request.result.close();
-          database = undefined;
+          if (database === pending) database = null;
         };
         resolve(request.result);
       };
-      request.onerror = () => {
-        database = undefined;
-        reject(request.error);
-      };
+      request.onerror = () => reject(request.error);
+      request.onblocked = () => { blocked = true; reject(new Error("blocked")); };
     });
+    database = pending;
+    pending.catch(() => { if (database === pending) database = null; });
+    return pending;
   }
 
   function scheduleCoverage() {
@@ -222,38 +227,99 @@
   // Releasing an unfinished staging frame does not mean that another tab
   // freed space. Exclude these transient locks from wake-up notifications.
   const stagePrefix = "yummy-buffer-stage:";
+  // Firefox can partition IndexedDB in an embedded player while hiding the
+  // Web Locks inventory. Publish only this document's episode hashes inside
+  // that same storage partition. No player URLs or tab identities are stored.
+  const kept = new Map();
+  let hiddenLocks = false, leaseKey, heartbeat, pinnedHere, leaseDB;
+  const leaseRange = () => IDBKeyRange.bound("yb:lease:", "yb:lease:\uffff");
+  function writeLease(db) {
+    if (!hiddenLocks || prefetch) return;
+    leaseDB = db;
+    const ids = pinnedHere ? [pinnedHere, ...kept.keys()] : [];
+    if (!ids.length && !leaseKey) return;
+    const state = db.transaction("state","readwrite").objectStore("state");
+    if (!ids.length) {
+      state.delete(leaseKey);
+      clearInterval(heartbeat);
+      heartbeat = null;
+      return;
+    }
+    leaseKey ||= "yb:lease:" + crypto.randomUUID();
+    state.put({ids, stage:!!site?.target, until:Date.now()+180000},leaseKey);
+    heartbeat ||= setInterval(updateLease,30000);
+  }
+  function updateLease() {
+    if (!hiddenLocks || prefetch) return;
+    if (leaseDB) {
+      try { writeLease(leaseDB); return; } catch { leaseDB = null; }
+    }
+    if (pinnedHere) openDatabase().then(writeLease).catch(()=>{});
+  }
+  // Inspect pins in the eviction transaction. A failed read aborts the
+  // transaction rather than treating an unknown inventory as an empty one.
+  function readLeases(state, ids, includeStaging, done) {
+    const now = Date.now();
+    const rows = state.openCursor(leaseRange());
+    rows.onsuccess = () => {
+      const row = rows.result;
+      if (!row) { done(ids); return; }
+      const entry = row.value;
+      if (!(entry?.until > now) || !Array.isArray(entry.ids)) {
+        if (state.transaction.mode === "readwrite") row.delete();
+      } else if (includeStaging || !entry.stage) {
+        for (const id of entry.ids.slice(0,6)) if (typeof id==="string" && /^[a-f0-9]{64}$/.test(id)) ids.add(id);
+      }
+      row.continue();
+    };
+  }
   let releaseEpisode;
   function pinEpisode(activation) {
-    if (prefetch || !navigator.locks) return;
+    if (prefetch) return;
     releaseEpisode?.();
     const { promise, resolve } = Promise.withResolvers();
     releaseEpisode = resolve;
     activation.then(id => {
       if (id && releaseEpisode === resolve) {
-        return navigator.locks.request((site?.target ? stagePrefix : lockPrefix) + id, { mode: "shared" }, () => promise);
+        pinnedHere = id;
+        updateLease();
+        return navigator.locks?.request((site?.target ? stagePrefix : lockPrefix) + id, { mode: "shared" }, () => promise);
       }
     }).catch(() => {});
   }
-  window.addEventListener("pagehide", () => {
+  function unpin() {
     releaseEpisode?.();
     releaseEpisode = null;
-  });
+    pinnedHere = null;
+    updateLease();
+  }
+  window.addEventListener("pagehide",unpin);
   window.addEventListener("pageshow", event => {
     if (event.persisted && activeEpisode) pinEpisode(activeEpisode);
   });
 
   async function activeEpisodes(includeStaging=true) {
     const ids = new Set();
-    try {
-      const locks = await navigator.locks.query();
-      for (const { name } of [...locks.held, ...locks.pending]) {
-        if (name.startsWith(lockPrefix)) ids.add(name.slice(lockPrefix.length));
-        if (includeStaging && name.startsWith(stagePrefix)) ids.add(name.slice(stagePrefix.length));
+    if (!hiddenLocks) {
+      try {
+        const locks = await navigator.locks.query();
+        for (const { name } of [...locks.held, ...locks.pending]) {
+          if (name.startsWith(lockPrefix)) ids.add(name.slice(lockPrefix.length));
+          if (includeStaging && name.startsWith(stagePrefix)) ids.add(name.slice(stagePrefix.length));
+        }
+        return ids;
+      } catch {
+        hiddenLocks = true;
+        updateLease();
       }
-    } catch (_) {
-      // Without Web Locks the current player and its successor are still protected.
     }
-    return ids;
+    if (includeStaging) return ids; // save() includes leases only when eviction is needed.
+    const db = await openDatabase();
+    return new Promise((resolve,reject) => {
+      const tx = db.transaction("state");
+      readLeases(tx.objectStore("state"),ids,false,resolve);
+      tx.onabort = () => reject(tx.error);
+    });
   }
 
   function reclaim(fragments, pinned, required, reserve, background, done) {
@@ -361,7 +427,7 @@
           const required = bytes + entry.data.byteLength - MAX_BYTES;
           const extra = Math.max(0, reserve - prepared);
           if (required + extra <= 0) return writeEntry();
-          reclaim(fragments, pinned, required, extra, Boolean(protectedId || site?.target), freed => {
+          const evictUnpinned = () => reclaim(fragments, pinned, required, extra, Boolean(protectedId || site?.target), freed => {
             if (freed === null) {
               reason = "cache-full";
               return;
@@ -369,6 +435,8 @@
             bytes -= freed;
             writeEntry();
           });
+          if (hiddenLocks) readLeases(state,pinned,true,evictUnpinned);
+          else evictUnpinned();
         };
         if (reserve) preparedBytesFor(fragments, nextId, evict);
         else evict(0);
@@ -380,7 +448,8 @@
   }
 
   function keyFor(context) {
-    if (site && (context.frag?.encrypted || context.frag?.type !== "main" || (site.target && site.name !== "Ashdi" && site.selection().episode !== site.target))) return null;
+    if (context.frag?.encrypted) return null;
+    if (site && (context.frag?.type !== "main" || (site.target && site.name !== "Ashdi" && site.selection().episode !== site.target))) return null;
     if (!context.frag || context.part || context.responseType !== "arraybuffer") return null;
     const url = new URL(context.url, location.href);
     if (url.protocol !== "https:") return null;
@@ -478,21 +547,18 @@
 
   // Retain episodes already completed by the queue while the selected
   // title is active. Only the matching embedding page may send these IDs.
-  const kept = new Map();
   function keepEpisodes(ids) {
     const eligible = new Set(ids);
     for (const [id,release] of kept) {
       if (!eligible.has(id)) { release(); kept.delete(id); }
     }
-    if (!navigator.locks?.request) return;
     for (const id of eligible) {
       if (kept.has(id)) continue;
       const {promise, resolve} = Promise.withResolvers();
       kept.set(id,resolve);
-      navigator.locks.request(lockPrefix + id,{mode:"shared"},()=>promise).catch(()=>{
-        if (kept.get(id)===resolve) kept.delete(id);
-      });
+      Promise.resolve().then(()=>navigator.locks?.request(lockPrefix + id,{mode:"shared"},()=>promise)).catch(()=>{});
     }
+    updateLease();
   }
   if (diskQueue && !prefetch && !site?.target && !site?.inline && window.top!==window) {
     const owner = site?.topOrigin || parentSite;
@@ -530,7 +596,7 @@
 
   // Closing another tab makes its previously pinned episode reclaimable even
   // when no new network write arrives to emit a cache-room notification.
-  if (diskQueue && !prefetch && !site?.target && navigator.locks?.query) {
+  if (diskQueue && !prefetch && !site?.target) {
     let previous;
     setInterval(async () => {
       if (!activeEpisode || document.hidden) return;
@@ -546,6 +612,7 @@
   }
 
   function resetSite() {
+    unpin();
     keepEpisodes([]);
     diskQueue?.pause();
     activeEpisode = null;
