@@ -157,6 +157,9 @@
   }
   function reconcile(reduced=false) {
     const options=choices();
+    if(queue.data.player==="Ashdi") queue.a.frame.contentWindow?.postMessage({
+      type:"yb:successor", href:options[0]||"", source:queue.a.url.href
+    },queue.a.url.origin);
     const {done,failed}=queue;
     let i=0;
     while(i<done.length && done[i].href===options[i]) i++;
@@ -172,7 +175,7 @@
   function canStart() {
     const {data}=queue;
     return data.ready===true && !data.failed && !data.seeking && !data.ended && !pending && !document.hidden &&
-      !(prefs.slowNetwork && navigator.onLine===false);
+      navigator.onLine!==false;
   }
   function render() {
     if (!queue) return;
@@ -295,6 +298,16 @@
     if (data?.type !== "yb:watch" || !current()) return;
     const a=active();
     if (!a || a.frame.contentWindow!==event.source || event.origin!==a.url.origin) return;
+    // WindowProxy survives iframe navigation. Ignore reports from the old
+    // document while AniTube changes the selected row and the iframe URL.
+    if (title.site==="tube" && a.url.hostname==="ashdi.vip") {
+      const row = tubeEpisodes().find(x=>x.classList.contains("active"));
+      const chosen = URL.parse(row?.dataset.file,location.href);
+      const path = a.url.pathname.replace(/\/$/,"");
+      if (data.player!=="Ashdi" || typeof data.vodPath!=="string" ||
+          data.vodPath.replace(/\/$/,"")!==path ||
+          (chosen?.hostname==="ashdi.vip" && chosen.pathname.replace(/\/$/,"")!==path)) return;
+    }
     const reply = obj=>event.source.postMessage(obj,event.origin);
     const n=pageEpisode()||data.episode||1;
     if (!Number.isSafeInteger(n) || n<1 || n>100000 || typeof data.player!=="string" ||
@@ -336,6 +349,6 @@
   });
   setInterval(()=>{if(queue && !stillCurrent()) reset();},1000);
   document.addEventListener("visibilitychange",()=>{if(document.hidden)stop();});
-  window.addEventListener("offline",()=>{if(prefs.slowNetwork)stop();});
+  window.addEventListener("offline",stop);
   window.addEventListener("pagehide",reset);
 })();

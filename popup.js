@@ -107,3 +107,36 @@
     loading=false;read(data);
   }).catch(()=>{help.textContent="Не вдалося прочитати налаштування.";});
 })();
+(() => {
+  const api=globalThis.browser?.runtime?.id?globalThis.browser:globalThis.chrome;
+  const box=document.querySelector("#pins");
+  const note=box.querySelector("p");
+  const [toggle,release,clear]=box.querySelectorAll("button");
+  let last,tab;
+  const size=n=>(n/1048576).toFixed(1)+" МіБ";
+  async function send(action) {
+    for (const b of [toggle,release,clear]) b.disabled=true;
+    try {
+      tab??=(await api.tabs.query({active:true,currentWindow:true}))[0].id;
+      const r=await api.tabs.sendMessage(tab,{type:"yb:manage",action,id:last?.id});
+      if (!r?.id) throw Error();
+      last=r;
+      box.hidden=false;
+      toggle.textContent=r.pin?"Відкріпити":r.next?"Закріпити цю й наступну":"Закріпити цю серію";
+      release.hidden=!r.count;
+      const warn=r.full||r.bytes>=r.limit||r.estimate>r.limit;
+      note.style.color=warn?"#ffbd88":"";
+      note.textContent=(action==="clear"?"Очищено. Активні плеєри можуть знову наповнювати кеш. ":"")+
+        "Зайнято в плеєрі "+size(r.bytes)+" з "+size(r.limit)+". "+
+        (r.estimate?"Оцінка "+(r.next?"двох серій":"серії")+" ≈ "+size(r.estimate)+". ":"Розмір ще невідомий. ")+
+        (warn?"Місця може не вистачити. ":"")+
+        (r.next?"":"Наступну серію не визначено. ")+"Захист від витіснення не резервує місце. Груп закріплено: "+r.count+".";
+      for (const b of [toggle,release,clear]) b.disabled=false;
+    } catch { if(last) note.textContent="Відкрийте плеєр і повторно відкрийте меню."; }
+  }
+  toggle.onclick=()=>send(last.pin?"release":"pin");
+  release.onclick=()=>{if(confirm("Відкріпити всі серії цього плеєра?"))send("all");};
+  clear.onclick=()=>{if(confirm("Видалити кеш відео й закріплення цього плеєра? Історію та налаштування буде збережено."))send("clear");};
+  document.querySelector("#cacheLimitMiB").addEventListener("change",()=>setTimeout(()=>send("status"),350));
+  send("status");
+})();

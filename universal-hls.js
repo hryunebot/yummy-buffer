@@ -419,7 +419,8 @@ function ybStartHlsV3() {
           s.video.dataset.ybCacheHits=String(++s.hits);
           callbacks.onSuccess({url:context.url,data},stats,context,null);
         };
-        const timer=setTimeout(finish,120);
+        // Match the site adapters. No delay on a completed miss or error.
+        const timer=setTimeout(finish,navigator.onLine===false?3000:slow(s)?650:120);
         this.stopRead=()=>{clearTimeout(timer);this.stopRead=null;};
         read(item.key).then(finish,()=>finish());
       }

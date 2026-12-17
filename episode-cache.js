@@ -41,7 +41,7 @@
     let offset = 0;
     function add(frag, duration) {
       const url = URL.parse(frag.url);
-      if (url?.protocol !== "https:" || frag.gap || frag.encrypted || frag.type !== "main") return false;
+      if (url?.protocol !== "https:" || frag.gap || frag.encrypted || frag.decryptdata?.method || frag.type !== "main") return false;
       const range = Number.isFinite(frag.byteRangeStartOffset) && Number.isFinite(frag.byteRangeEndOffset);
       const rangeStart = range ? frag.byteRangeStartOffset : 0;
       const rangeEnd = range ? frag.byteRangeEndOffset : 0;
@@ -118,6 +118,73 @@
     let revision = 0;
     let previousPlaylist, alarm;
 
+    const data = () => document.documentElement.dataset;
+    function invalidate() {
+      if (hidden) return;
+      delete data().ybPlayable;
+      delete data().ybOfflineSeconds;
+      delete data().ybReconnect;
+      delete data().ybCacheRanges;
+      delete data().ybSampleBytes;
+    }
+    function snapshot(active, hits) {
+      if (hidden || job!==active || !current(active.activation)) return;
+      const spans=[];
+      const available=new Set();
+      let total=0;
+      active.items.forEach((item,i)=>{
+        if (!hits[i]) return;
+        const frag=item.context.frag;
+        if (!item.duration) { available.add(frag); return; }
+        if (frag.initSegment && !available.has(frag.initSegment)) return;
+        const [a,b]=item.coverage;
+        total+=item.duration;
+        const last=spans.at(-1);
+        if (last && a===last[1]) last[1]=b;
+        else spans.push([a,b]);
+      });
+      active.seconds=total;
+      active.present=new Set(active.items.filter((_,i)=>hits[i]).map(item=>item.key));
+      const ranges=JSON.stringify(spans);
+      Object.assign(data(),{ybPlayable:ranges,ybCacheRanges:ranges,ybCacheRangesUrl:location.href});
+      if (hits.every(Boolean)) {
+        delete data().ybReconnect;
+        if (active.state!=="ready") {controller?.abort();controller=null;active.pending=null;report("ready");}
+      } else if (active.state==="ready") {
+        report("waiting",offline()?"offline":undefined);
+      } else data().ybDiskSeconds=String(total);
+    }
+    let sequence=0;
+    async function refresh() {
+      const active=job;
+      if (hidden || !active || !current(active.activation)) return;
+      const tag=++sequence;
+      try {
+        const hits=await inventory(active.items);
+        if (tag===sequence) snapshot(active,hits);
+      } catch (_) { if(tag===sequence) invalidate(); }
+    }
+    function order(active,saved) {
+      const t=hidden?0:Number(data().ybPosition)||0;
+      const pivot=active.items.findIndex(item=>item.coverage?.[1]>t);
+      const sorted=new Set();
+      const inits=new Map();
+      active.items.forEach((item,i)=>{if(!item.duration)inits.set(item.context.frag,i);});
+      for(let n=0;n<active.items.length;n++) {
+        const i=(Math.max(0,pivot)+n)%active.items.length;
+        const item=active.items[i];
+        if (!item.duration) continue;
+        const init=inits.get(item.context.frag.initSegment);
+        if(init!==undefined && !saved[init]) sorted.add(active.items[init]);
+        if(!saved[i]) sorted.add(item);
+      }
+      return [...sorted];
+    }
+    if (!hidden) {
+      document.addEventListener("seeking",()=>{pause(); refresh();},true);
+      document.addEventListener("yb-player-reset",()=>{pause();job=null;invalidate();});
+      window.addEventListener("pageshow",refresh);
+    }
     function report(state, reason, requiredBytes) {
       if (!job) return;
       job.state = state;
@@ -137,26 +204,44 @@
       const valid = () => !signal.aborted && current(active.activation) && active === job;
       const saved = await inventory(active.items);
       if (!valid()) return;
-      const missing = active.items.filter((item, i) => !saved[i]);
+      const missing = order(active,saved);
+      // Keep at most one bounded fragment in this job. Another tab may have
+      // committed it while we were waiting for space.
+      if (active.pending && !missing.includes(active.pending.item)) active.pending = null;
       active.seconds = saved.reduce((total, hit, i) => total + (hit ? active.items[i].duration : 0), 0);
       report("loading");
       for (const item of missing) {
         if (!valid()) return;
-        if (slowMode() && offline()) {report("waiting","offline");return;}
-        const started = performance.now();
-        const data = await request(active, item, signal);
-        if (!valid()) return;
-        if (!(data instanceof ArrayBuffer) || !data.byteLength || data.byteLength > maxBytes) {
-          report("failed", "unsupported-loader");
-          return;
+        // The foreground or another tab may have filled a hole since inventory.
+        if ((await inventory([item]))[0]) {
+          if (!valid()) return;
+          active.seconds+=item.duration;
+          continue;
         }
+        if (!valid()) return;
+        const retained = active.pending?.item === item ? active.pending : null;
+        let fragment = retained;
+        if (!fragment) {
+          if (offline()) {report("waiting","offline");return;}
+          const started = performance.now();
+          const data = await request(active, item, signal);
+          if (!valid()) return;
+          if (!(data instanceof ArrayBuffer) || !data.byteLength || data.byteLength > maxBytes) {
+            report("failed", "unsupported-loader");
+            return;
+          }
+          fragment = { item, data, elapsed: performance.now() - started };
+        }
+        const {data, elapsed} = fragment;
         const result = await write(item.key, { data, coverage: item.coverage, savedAt: Date.now(),
-          elapsed: performance.now() - started }, active.activation);
+          elapsed }, active.activation);
         if (!valid()) return;
         if (result.bytes === undefined) {
+          if (result.reason === "cache-full" && !hidden) active.pending = fragment;
           report("failed", result.reason || "storage", result.reason === "cache-full" ? data.byteLength : undefined);
           return;
         }
+        if (retained) active.pending = null;
         active.seconds += item.duration;
         active.attempts = 0;
         report("loading");
@@ -175,7 +260,7 @@
     function resume() {
       if (stopped || !canRun || !job || controller || job.state !== "waiting" ||
           !current(job.activation) || document.hidden || Date.now() < job.retryAt) return;
-      if (slowMode() && offline()) {
+      if (offline()) {
         if (job.reason !== "offline") report("waiting","offline");
         return;
       }
@@ -186,7 +271,7 @@
         if (controller !== running || active !== job || !current(active.activation)) return;
         const network = error.message === "network";
         const gentle = slowMode();
-        if (network && gentle && offline()) {
+        if (network && offline()) {
           report("waiting","offline");
         } else if (network && active.attempts < (gentle ? 4 : hidden ? 0 : 2)) {
           const delay = gentle ? 2000 * 2 ** active.attempts : 3000 * (active.attempts+1);
@@ -205,16 +290,25 @@
       });
     }
     window.addEventListener("offline", () => {
-      if (!slowMode() || !job || !["loading","waiting"].includes(job.state)) return;
+      if(!hidden) refresh();
+      if (!job || !["loading","waiting"].includes(job.state)) return;
       const wasAllowed = canRun;
       pause();
       canRun = wasAllowed;
       report("waiting","offline");
     });
     window.addEventListener("online", () => {
-      if (job?.state !== "waiting" || job.reason !== "offline") return;
+      if (!job || !current(job.activation)) return;
+      if (!hidden) {
+        data().ybReconnect="1";
+        refresh();
+      }
+      if (!hidden) canRun=false;
+      if (job.state==="failed" && job.reason==="network") report("waiting");
+      if (job.state!=="waiting") return;
+      job.attempts=0;
       job.retryAt = 0;
-      if (hidden) resume(); else control();
+      if (hidden) resume(); // Foreground resumes on a fresh network/position tick.
     });
 
     function observe(sample, config, options, episode, activation) {
@@ -227,6 +321,7 @@
         controller?.abort();
         controller = null;
         if (!hidden) canRun = false;
+        invalidate();
         previousPlaylist = details;
         let plan;
         try { plan = planFor(details, episode, sample); } catch (_) {}
@@ -238,6 +333,7 @@
         }
         job = { ...plan, activation, config, options, attempts: 0, retryAt: 0, seconds: 0 };
         report("waiting");
+        refresh();
         resume();
       });
     }
@@ -262,9 +358,9 @@
       if (document.hidden) pause();
       else if (hidden) { canRun = true; resume(); }
     });
-    window.addEventListener("pagehide", () => { stopped = true; pause(); });
+    window.addEventListener("pagehide", () => { stopped = true; pause(); if (job) job.pending = null; });
     window.addEventListener("pageshow", () => { stopped = false; });
-    return { observe, pause };
+    return { observe, pause, refresh, has:key=>job?.present?.has(key)===true };
   }
 
   globalThis.YummyEpisodeCache = Object.freeze({ create, PlaylistLoader, remember, patientOptions });

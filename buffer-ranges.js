@@ -45,7 +45,9 @@
       const [previousStart, previousEnd] = ranges[index - 1];
       const [nextStart, nextEnd] = ranges[index];
       if (position < previousStart || position < previousEnd - SEAM_MARGIN_SECONDS) break;
-      if (position >= nextStart || nextStart <= previousEnd) continue;
+      // After a seek the clock can land on the first sample of the new
+      // range and stall there. Only the watchdog calls this after a stall.
+      if (position > nextStart + SEAM_MARGIN_SECONDS / 2 || nextStart <= previousEnd) continue;
       const target = nextStart + SEAM_MARGIN_SECONDS;
       if (nextStart <= previousEnd + MAX_COUNTER_GAP_SECONDS && target < nextEnd) return target;
       break;

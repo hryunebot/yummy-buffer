@@ -41,6 +41,61 @@
       for (const key of Object.keys(defaults)) if (!updated.has(key)) apply(key,data[key]);
     }).catch(() => {});
   }
+  // Only the extension popup may request a destructive action. The frame's
+  // IndexedDB partition is the same one used by its media loader.
+  if (!site?.target && !location.hash.startsWith("#yummy-buffer-next") &&
+      (site || /(^|\.)kodik(?:player\.com|\.info|\.biz)$/.test(location.hostname))) {
+    const management = async (action, expected) => {
+      const d=document.documentElement.dataset;
+      const id=d.ybPlayerId;
+      if (!/^[a-f0-9]{64}$/.test(id) || (expected && id!==expected)) throw Error();
+      const next=/^[a-f0-9]{64}$/.test(d.ybNextId) ? d.ybNextId : null;
+      const db=await new Promise((resolve,reject)=>{
+        const req=indexedDB.open("yummy-buffer-fragments",3);
+        req.onupgradeneeded=()=>req.transaction.abort();
+        req.onerror=()=>reject(req.error);
+        req.onsuccess=()=>resolve(req.result);
+      });
+      try {
+        return await new Promise((resolve,reject)=>{
+          const tx=db.transaction(["state","fragments"],action==="status"?"readonly":"readwrite");
+          const state=tx.objectStore("state");
+          const bytes=state.get("bytes"),read=state.get("yb:pins");
+          let result;
+          read.onsuccess=()=>{
+            const pins=new Map(read.result||[]);
+            if (action==="pin") pins.set(id,next);
+            if (action==="release") pins.delete(id);
+            if (action==="all" || action==="clear") pins.clear();
+            if (action==="clear") {
+              tx.objectStore("fragments").clear();
+              state.put(0,"bytes");
+              state.delete("yb:pressure");
+            }
+            if (action!=="status") state.put([...pins],"yb:pins");
+            result={id, next:!!next, pin:pins.has(id), count:pins.size,
+              bytes:action==="clear"?0:bytes.result||0,limit:Number(d.ybCacheMiB||2048)*1048576,
+              estimate:Number(d.ybSampleBytes||0)*(next?2:1),full:action!=='clear' && (['cache-full','quota'].includes(d.ybDiskReason)||['full','quota'].includes(d.ybCacheStatus))};
+          };
+          tx.onabort=()=>reject(tx.error);
+          tx.oncomplete=()=>{
+            if(action!=="status"){
+              const ch=new BroadcastChannel("yb:fragments:3");
+              ch.postMessage(action);ch.close();
+            }
+            resolve(result);
+          };
+        });
+      } finally {db.close();}
+    };
+    ybApi.runtime.onMessage.addListener((m,sender,reply)=>{
+      if (sender.id!==ybApi.runtime.id || m?.type!=="yb:manage" || !document.documentElement.dataset.ybPlayerId ||
+          !["status","pin","release","all","clear"].includes(m.action) ||
+          (m.action!=="status" && m.id!==document.documentElement.dataset.ybPlayerId)) return;
+      management(m.action,m.id).then(reply,()=>reply({error:true}));
+      return true;
+    });
+  }
   const preferences = { showCounter: true, autoHideCounter: true, showTimeline: true, recoverVideo: true,
     cacheFullEpisode: true };
   const COUNTER_DELAY = 3000;
@@ -72,6 +127,17 @@
   let externalLayer;
   const shadowRoots = new WeakSet();
 
+  // Some players stop buffering after 30–60 s in memory. Once playback
+  // has actually started, a long quiet pause is safe for background work.
+  const pausedSince = new WeakMap();
+  function quietPause(video, ahead, network) {
+    const since = pausedSince.get(video);
+    return video.paused && !video.seeking && !video.error && !video.ended && video.readyState >= 2 &&
+      video.played?.length > 0 && ahead >= 12 && !document.hidden &&
+      since !== undefined && performance.now() - since >= 12000 &&
+      network.networkBusy === false && network.networkIdleMs >= 8000;
+  }
+
   let restored = false, lastSiteReport = 0, lastChoice = 0;
   function reportSite(video, ahead, confirmed) {
     if (!site || performance.now()-lastSiteReport < 450) return;
@@ -82,8 +148,10 @@
     const ready = preferences.cacheFullEpisode && data.ybDiskState === "ready" && matchesPlayer(data.ybDiskUrl) &&
       network.networkBusy === false && network.networkIdleMs > 2000 &&
       !video.seeking && !video.error && !video.ended && video.played.length > 0 &&
-      ahead >= Math.min(data.ybSlow==="on" ? 90 : 30,video.duration-video.currentTime)-0.25;
-    window.top.postMessage({type:"yb:watch",player:site.name,episode:state.episode,season:state.season,
+      (ahead >= Math.min(data.ybSlow==="on" ? 90 : 30,video.duration-video.currentTime)-0.25 ||
+        quietPause(video, ahead, network));
+    window.top.postMessage({type:"yb:watch",player:site.name,
+      ...(site.name==="Ashdi" && {vodPath:location.pathname}),episode:state.episode,season:state.season,
       voice:state.voice,next:!!state.next,available:state.available||0,time:video.currentTime,duration:video.duration,started:video.played.length>0,
       paused:video.paused,seeking:video.seeking,ended:video.ended,restored,ready,
       room:data.ybRoomRevision,disk:diskSummary(data),failed:data.ybDiskState==="failed"},site.topOrigin);
@@ -287,7 +355,7 @@
   function recoverFrameIfNeeded(video, ranges) {
     const record = frameWatchers.get(video);
     if (!record) return;
-    const active = preferences.recoverVideo && document.visibilityState === "visible" && video.clientWidth > 0 && video.clientHeight > 0;
+    const active = navigator.onLine!==false && !document.documentElement.dataset.ybReconnect && preferences.recoverVideo && document.visibilityState === "visible" && video.clientWidth > 0 && video.clientHeight > 0;
     const target = record.watcher.check({
       now: performance.now(),
       position: video.currentTime,
@@ -322,6 +390,7 @@
       if (!external) video.preload = "auto";
       watchFrames(video);
       const resetSource = () => {
+        pausedSince.delete(video);
         waitingMetadata.add(video);
         bufferActivity.delete(video);
         if (selectedVideo === video) {
@@ -345,8 +414,13 @@
         waitingMetadata.delete(video);
         scheduleUpdate();
       });
-      video.addEventListener("seeking", () => {
+      const interruptPause = () => {
+        pausedSince.delete(video);
         if (selectedVideo === video) pauseDisk();
+      };
+      video.addEventListener("play", interruptPause);
+      video.addEventListener("seeking", () => {
+        interruptPause();
         noteUserSeek(video);
       });
       for (const event of ["progress", "durationchange", "seeked", "seeking",
@@ -556,7 +630,7 @@
     const remaining = video.duration - video.currentTime;
     const enough = ahead >= 1 && ahead + 1 >= Math.min(580, remaining);
     const gentle = data.ybSlow === "on";
-    const idle = network.networkBusy === false && (enough ? network.networkIdleMs >= (gentle ? 1200 : 800) :
+    const idle = (data.ybReconnect==="1" && network.networkBusy===false && network.networkIdleMs>=250) || quietPause(video, ahead, network) || network.networkBusy === false && (enough ? network.networkIdleMs >= (gentle ? 1200 : 800) :
       ahead >= (gentle && !video.paused ? 150 : 90) && network.networkIdleMs >= 8000);
     const allowed = confirmed && started && preferences.cacheFullEpisode && !document.hidden &&
       !video.seeking && !video.ended && !video.error && (!resumeRequest || resumeRequest.applied) && idle;
@@ -661,12 +735,25 @@
       const style = getComputedStyle(v);
       return rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0 &&
         rect.left < innerWidth && rect.top < innerHeight && style.visibility === "visible" && style.opacity !== "0";
-    }) : [...videos].filter(v=>!site || (v.matches(site.selector) && (!Number.isFinite(v.duration)||v.duration>45)));
+    }) : [...videos].filter(v => {
+      if (site) return v.matches(site.selector) && (!Number.isFinite(v.duration) || v.duration>45);
+      if (!hasTitleParent) return true;
+      // A short clip before the episode cannot contain the pending bookmark.
+      // Keep the request intact until the actual media has loaded.
+      if (resumeRequest && !resumeRequest.applied && Number.isFinite(v.duration) &&
+          resumeRequest.time >= v.duration) return false;
+      return !v.closest?.(".preroll,.vast-ad,.ad-container,.vjs-ad-playing,[data-ad-playing='true']");
+    });
     const video = candidates.sort((a, b) => {
+      if (hasTitleParent && !external) {
+        const main = v => Number(!!v.matches?.(".flowplayer video.fp-engine, .flowplayer video.hlsjs-engine"));
+        if (main(a) !== main(b)) return main(a) - main(b);
+      }
       const area = v => v.clientWidth * v.clientHeight;
       return Number(!a.paused) - Number(!b.paused) || area(a) - area(b);
     }).pop();
     if (selectedVideo !== video) {
+      if (selectedVideo) pausedSince.delete(selectedVideo);
       pauseDisk();
       selectedVideo = video;
       seekGesture = null;
@@ -677,6 +764,7 @@
       if (video && external) video.preload = "auto";
     }
     if (!video) {
+      delete document.documentElement.dataset.ybOfflineSeconds;
       clearTimeline();
       if (badge) badge.host.hidden = true;
       return;
@@ -689,6 +777,10 @@
       Number.isFinite(video.duration) && video.duration > 0;
     const ranges = mediaReady ? bufferRanges.read(video.buffered, video.duration) : [];
     const { ahead, behind } = bufferRanges.around(ranges, video.currentTime);
+    if (mediaReady && video.paused && !video.seeking && !video.error && !video.ended &&
+        video.played?.length && !document.hidden) {
+      if (!pausedSince.has(video)) pausedSince.set(video, performance.now());
+    } else pausedSince.delete(video);
     if (site?.inline) globalThis.YummyCinemaProgress?.(video);
     else if (site) reportSite(video,ahead,confirmed);
     if (mediaReady) {
@@ -713,7 +805,25 @@
     const cacheBytes = root.getAttribute("data-yb-cache-bytes");
     const cacheStatus = root.getAttribute("data-yb-cache-status");
     const cacheIssue = cacheStatus === "quota" || cacheStatus === "error";
-    const diskText = mediaReady ? diskSummary(root.dataset) : "";
+    const d=root.dataset;
+    d.ybPosition=String(video.currentTime);
+    let diskText = mediaReady ? diskSummary(d) : "";
+    if(mediaReady && confirmed && !video.mediaKeys && !d.ybSeparateAudio && d.ybPlayable &&
+        matchesPlayer(d.ybDiskUrl) && Math.abs(Number(d.ybDiskTarget)-video.duration)<1) {
+      // Merge actual MSE spans and exact current-playlist hits only until the first hole.
+      let end=video.currentTime;
+      try {
+        const spans=[...ranges,...JSON.parse(d.ybPlayable)].sort((a,b)=>a[0]-b[0]);
+        for(const [a,b] of spans) {
+          if(!Number.isFinite(a)||!Number.isFinite(b)||a>end+1e-6)break;
+          end=Math.max(end,b);
+        }
+        const seconds=Math.max(0,Math.min(end,video.duration)-video.currentTime);
+        d.ybOfflineSeconds=String(seconds);
+        diskText="Без мережі "+format(seconds)+(diskText?" · "+diskText:"");
+      } catch { delete d.ybOfflineSeconds; }
+    } else delete d.ybOfflineSeconds;
+    if (d.ybCacheStatus==="full") diskText+=" · бракує місця";
     const diskFailed = diskText && root.dataset.ybDiskState === "failed";
     const lowReserve = !status.full && ahead < 10 * (video.playbackRate || 1);
     const needsAttention = !mediaReady || video.error || video.seeking || video.readyState < 3 ||
@@ -728,7 +838,13 @@
     view.disk.style.display = diskText ? "block" : "none";
     view.disk.style.color = diskFailed ? "#ffc8a3" : "#87e8c1";
     if (diskText && confirmed) details.push(`Ціль у пам’яті ${format(targetSeconds)}`);
-    if (cacheBytes !== null) details.push(`Увесь кеш ${(Number(cacheBytes) / 1048576).toFixed(1)} МіБ`);
+    if (cacheBytes !== null) {
+      const limit = Number(root.dataset.ybCacheMiB);
+      const cap = [512,1024,2048,4096,8192].includes(limit) ? " / " + limit : "";
+      details.push("Увесь кеш " + (Number(cacheBytes) / 1048576).toFixed(1) + cap + " МіБ");
+    }
+    if (mediaReady && video.playbackRate > 0 && video.playbackRate !== 1)
+      details.push("За швидкості " + video.playbackRate + "× вистачить на " + format(ahead / video.playbackRate));
     if (cacheStatus === "quota") details.push("Вичерпано квоту сховища браузера");
     if (cacheStatus === "error") details.push("Помилка запису кешу");
     const recoveries = frameWatchers.get(video)?.attempts;
@@ -787,4 +903,3 @@
   }
   setInterval(update, 500);
 })();
-

@@ -14,6 +14,7 @@
   const EXTENDED_TARGET = 600;
   const EXTENDED_RESERVE = 90;
   const NETWORK_IDLE_MS = 8000;
+  const PREVIEW_IDLE_MS = 1200;
   const PAUSE_GRACE_MS = 12000;
   const RETRY_DELAYS = [4000, 8000];
   const kodikHost = /^(?:[a-z0-9-]+\.)*(?:kodik\.info|kodik\.biz|kodikplayer\.com)$/i;
@@ -62,6 +63,7 @@
   let slowNetwork = true;
   const offline = () => globalThis.navigator?.onLine === false;
   let needPlaybackUpdate = offline();
+  let previewNeedsReport = false;
   let compact = false;
   let nextButton;
   let indicator;
@@ -470,11 +472,22 @@
       (full || Date.now() - edgeChangedAt >= NETWORK_IDLE_MS);
     const disconnected = offline();
     if (disconnected) needPlaybackUpdate = true;
-    const canExtend = !needPlaybackUpdate && idle && reserve >= 1 && reserve + 1 >= Math.min(EXTENDED_RESERVE, remaining);
+    // A paused player with the complete current episode on disk can have a
+    // lower memory cap than EXTENDED_RESERVE. Keep the usual playback guard.
+    const pausedOnDisk = full && settledPause && !playing && reserve >= STOP_RESERVE;
+    const canExtend = !needPlaybackUpdate && idle && reserve >= 1 &&
+      (pausedOnDisk || reserve + 1 >= Math.min(EXTENDED_RESERVE, remaining));
     const pausedWithReserve = !playing && hasPlayed && playback?.confirmed && !playback.seeking &&
       !playback.ended && document.visibilityState === "visible" && playback.networkBusy === false &&
       reserve >= 1 && reserve + 1 >= Math.min(EXTENDED_RESERVE, remaining);
-    const canPrepare = !needPlaybackUpdate && (playing || (pausedWithReserve && (retryOnPause || canExtend)));
+    // A short preview also shares the connection with foreground playback.
+    // Older players can omit network telemetry, so apply the quiet interval
+    // only to measured idle time. A real request always takes priority.
+    const previewAllowed = !slowNetwork || (!previewNeedsReport && document.visibilityState === "visible" &&
+      playback?.networkBusy !== true && (playback?.networkBusy !== false ||
+        !Number.isFinite(playback.networkIdleMs) || playback.networkIdleMs >= PREVIEW_IDLE_MS));
+    const canPrepare = !needPlaybackUpdate && previewAllowed &&
+      (playing || (pausedWithReserve && (retryOnPause || canExtend)));
     if (ready) {
       if (extended || completeEpisode || !canExtend) {
         publish("ready");
@@ -532,6 +545,7 @@
     if (playback?.diskRevision !== event.data.diskRevision ||
         (full && event.data.diskState !== "ready")) resetNext();
     playback = event.data;
+    previewNeedsReport = document.visibilityState !== "visible";
     if (!offline() && playback.confirmed && !playback.seeking && !playback.ended && playback.networkBusy !== true) {
       needPlaybackUpdate = false;
     }
@@ -558,6 +572,7 @@
   });
   window.addEventListener("online", refresh);
   document.addEventListener("visibilitychange", () => {
+    previewNeedsReport = true;
     edgeChangedAt = Date.now();
     refresh();
   });

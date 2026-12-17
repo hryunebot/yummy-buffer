@@ -11,7 +11,11 @@
   const MAX_FRAGMENT_BYTES = 24 * 1024 * 1024;
   const PREFETCH_BYTES = 24 * 1024 * 1024;
   const EXTENDED_BYTES = 128 * 1024 * 1024;
-  const READ_TIMEOUT = 120;
+  // A real miss falls through immediately. Bound only a pending disk read.
+  function readBudget() {
+    if (globalThis.navigator?.onLine === false) return 3000;
+    return document.documentElement?.dataset?.ybSlow === "on" ? 650 : 120;
+  }
   let database;
   let episode;
   let activeEpisode;
@@ -173,6 +177,10 @@
             document.documentElement?.setAttribute("data-yb-cache-bytes", String(usage.result || 0));
           }
         };
+        if (diskQueue && document.documentElement.dataset.ybDiskState!=="unsupported") {
+          diskQueue.refresh();
+          return;
+        }
         const ranges = [];
         const cursorRequest = index.openKeyCursor(IDBKeyRange.bound([id], [id, []]));
         cursorRequest.onsuccess = () => {
@@ -258,7 +266,7 @@
   }
   // Inspect pins in the eviction transaction. A failed read aborts the
   // transaction rather than treating an unknown inventory as an empty one.
-  function readLeases(state, ids, includeStaging, done) {
+  function readLeases(state, ids, includeStaging, done, owners) {
     const now = Date.now();
     const rows = state.openCursor(leaseRange());
     rows.onsuccess = () => {
@@ -268,7 +276,10 @@
       if (!(entry?.until > now) || !Array.isArray(entry.ids)) {
         if (state.transaction.mode === "readwrite") row.delete();
       } else if (includeStaging || !entry.stage) {
-        for (const id of entry.ids.slice(0,6)) if (typeof id==="string" && /^[a-f0-9]{64}$/.test(id)) ids.add(id);
+        for (const id of entry.ids.slice(0,6)) if (typeof id==="string" && /^[a-f0-9]{64}$/.test(id)) {
+          ids.add(id);
+          if (!entry.stage) owners?.add(id);
+        }
       }
       row.continue();
     };
@@ -298,13 +309,17 @@
     if (event.persisted && activeEpisode) pinEpisode(activeEpisode);
   });
 
-  async function activeEpisodes(includeStaging=true) {
+  async function activeEpisodes(includeStaging=true, owners) {
     const ids = new Set();
     if (!hiddenLocks) {
       try {
         const locks = await navigator.locks.query();
         for (const { name } of [...locks.held, ...locks.pending]) {
-          if (name.startsWith(lockPrefix)) ids.add(name.slice(lockPrefix.length));
+          if (name.startsWith(lockPrefix)) {
+            const id = name.slice(lockPrefix.length);
+            ids.add(id);
+            owners?.add(id);
+          }
           if (includeStaging && name.startsWith(stagePrefix)) ids.add(name.slice(stagePrefix.length));
         }
         return ids;
@@ -322,9 +337,14 @@
     });
   }
 
-  function reclaim(fragments, pinned, required, reserve, background, done) {
+  function reclaim(fragments, pinned, required, reserve, background, done, hard) {
     // Reading just the keys avoids copying hundreds of MiB of protected media.
-    const protectedKeys = new Set();
+    const protectedKeys = new Set(), mandatory=new Set();
+    // Skip pinned payloads by index, including those owned by closed tabs.
+    for(const id of hard){
+      const entries=fragments.index("coverage").getAllKeys(IDBKeyRange.bound([id],[id,[]]));
+      entries.onsuccess=()=>{for(const key of entries.result) mandatory.add(key);};
+    }
     for (const id of pinned) {
       const range = IDBKeyRange.bound([id], [id, []]);
       const entries = fragments.index("coverage").getAllKeys(range);
@@ -334,7 +354,7 @@
     fifo.onsuccess = () => {
       const victims = [];
       const fallback = [];
-      let keys = fifo.result;
+      let keys = fifo.result.filter(key=>!mandatory.has(key));
       let index = 0;
       let freed = 0;
       function select() {
@@ -358,6 +378,7 @@
         read.onsuccess = () => {
           const entry = read.result;
           // Initialization segments and older entries may have no coverage key.
+          if (hard.has(entry.episodeId)) return select();
           if (keys !== fallback && pinned.has(entry.episodeId)) fallback.push(key);
           else {
             victims.push(key);
@@ -375,7 +396,8 @@
     entry.data = entry.data.slice(0);
     const MAX_BYTES = cacheByteLimit();
     const legacyProbe = prefetch && !protectedId;
-    const [id, nextId, pinned] = await Promise.all([activation, nextActivation, legacyProbe ? null : activeEpisodes()]);
+    const owners = new Set();
+    const [id, nextId, pinned] = await Promise.all([activation, nextActivation, legacyProbe ? null : activeEpisodes(true, owners)]);
     if (!id) return { reason: "storage" };
     entry.episodeId = id;
     entry.prefetched = prefetch || Boolean(site?.target);
@@ -387,6 +409,7 @@
       const transaction = db.transaction(["fragments", "state"], "readwrite");
       const fragments = transaction.objectStore("fragments");
       const state = transaction.objectStore("state");
+      const manual = state.get("yb:pins");
       const prior = fragments.getKey(key);
       const usage = state.get("bytes");
       let committedBytes;
@@ -429,20 +452,29 @@
           if (required + extra <= 0) return writeEntry();
           const evictUnpinned = () => reclaim(fragments, pinned, required, extra, Boolean(protectedId || site?.target), freed => {
             if (freed === null) {
+              // A tab may acquire and release its pin entirely between two
+              // polls. Remember the actual owners at the failed write. Never
+              // include transient staging frames or inferred successor IDs.
+              if (owners.size) {
+                const keys = [...owners].filter(k => typeof k === "string" && k.length <= 64).slice(0,128);
+                state.put({at:Date.now(), keys}, "yb:pressure");
+              }
               reason = "cache-full";
               return;
             }
             bytes -= freed;
             writeEntry();
-          });
-          if (hiddenLocks) readLeases(state,pinned,true,evictUnpinned);
+          },new Set((manual.result||[]).flat().filter(Boolean)));
+          if (hiddenLocks) readLeases(state,pinned,true,evictUnpinned,owners);
           else evictUnpinned();
         };
         if (reserve) preparedBytesFor(fragments, nextId, evict);
         else evict(0);
       };
-      transaction.oncomplete = () => resolve({ bytes: committedBytes, reason,
-        freedRoom: committedBytes < previousBytes ? MAX_BYTES - committedBytes : 0 });
+      transaction.oncomplete = () => {
+        if(committedBytes!==undefined && prior.result===undefined) bus?.postMessage("changed");
+        resolve({ bytes: committedBytes, reason, freedRoom: committedBytes < previousBytes ? MAX_BYTES - committedBytes : 0 });
+      };
       transaction.onabort = () => reject(transaction.error || new Error("Fragment write aborted"));
     });
   }
@@ -466,6 +498,30 @@
         next.searchParams.set("episode", String(number + 1));
         next.searchParams.sort();
         activeNextEpisode = diskKey(next.href);
+      }
+      const d=document.documentElement.dataset;
+      delete d.ybPlayerId;
+      delete d.ybNextId;
+      delete d.ybPlayable;
+      delete d.ybSeparateAudio;
+      if (!prefetch && !site?.target) {
+        const activation=activeEpisode;
+        let successor=activeNextEpisode;
+        if(site && !site.inline) {
+          const s=site.selection();
+          successor=null;
+          if(s.next && s.episode>0) {
+            const u=new URL(episode);
+            if(site.name==="Kodik" && u.searchParams.has("episode")) u.searchParams.set("episode",String(s.episode+1));
+            u.hash=[s.season||0,s.episode+1,s.voice||""].join("|");
+            successor=diskKey(u.href);
+          }
+        }
+        Promise.all([activation,successor]).then(([id,next])=>{
+          if(!isCurrentActivation(activation))return;
+          d.ybPlayerId=id;
+          if(next)d.ybNextId=next;
+        }).catch(()=>{});
       }
       cachedHits = 0;
       prefetchedHits = 0;
@@ -545,6 +601,18 @@
     globalThis.YummyEpisodeCache?.create({ hidden: fullProbe, inventory, write: writeBackground, publish: publishDisk,
       current: isCurrentActivation, maxBytes: MAX_FRAGMENT_BYTES });
 
+  let bus;
+  try {
+    bus=new BroadcastChannel("yb:fragments:3");
+    bus.onmessage=({data})=>{
+      if(prefetch || site?.target || !activeEpisode)return;
+      if(data==="clear"||data==="release"||data==="all") {
+        delete document.documentElement.dataset.ybCacheStatus;
+        roomAvailable();
+      }
+      scheduleCoverage();
+    };
+  } catch (_) {}
   // Retain episodes already completed by the queue while the selected
   // title is active. Only the matching embedding page may send these IDs.
   function keepEpisodes(ids) {
@@ -563,7 +631,24 @@
   if (diskQueue && !prefetch && !site?.target && !site?.inline && window.top!==window) {
     const owner = site?.topOrigin || parentSite;
     const source = site ? window.top : window.parent;
+    let announced;
     window.addEventListener("message", event => {
+      if(event.source===source && event.origin===owner && site?.name==="Ashdi" &&
+          event.data?.type==="yb:successor" && activeEpisode &&
+          URL.parse(event.data.source)?.pathname===location.pathname){
+        const href=event.data.href;
+        const d=document.documentElement.dataset;
+        if(announced===href && d.ybNextId)return;
+        announced=href;delete d.ybNextId;
+        const u=URL.parse(href);
+        if(u?.origin===location.origin && /^\/vod\/\d+$/.test(u.pathname) && !u.username && !u.password) {
+          const activation=activeEpisode;
+          diskKey(playerKey(u.href).href).then(id=>{
+            if(isCurrentActivation(activation)&&announced===href)d.ybNextId=id;
+          }).catch(()=>{});
+        }
+        return;
+      }
       if (event.source !== source || event.origin !== owner || event.data?.type !== "yb:keep") return;
       const ids = event.data.ids;
       if (!Array.isArray(ids) || ids.length>5 ||
@@ -590,24 +675,44 @@
       const limit = cacheByteLimit();
       const larger = limit > previousLimit;
       previousLimit = limit;
-      if (larger) roomAvailable();
+      if (larger) {delete document.documentElement.dataset.ybCacheStatus;roomAvailable();}
     });
   }
 
   // Closing another tab makes its previously pinned episode reclaimable even
   // when no new network write arrives to emit a cache-room notification.
   if (diskQueue && !prefetch && !site?.target) {
-    let previous;
+    let previous, lastPressure = Date.now()-1, polling = false;
+    // This single bounded record shares the existing cache transaction and
+    // contains only lock IDs. Each foreground player consumes an event once.
+    async function recentPressure() {
+      const db = await openDatabase();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction("state");
+        const req = tx.objectStore("state").get("yb:pressure");
+        tx.oncomplete = () => resolve(req.result);
+        tx.onabort = () => reject(tx.error);
+      });
+    }
     setInterval(async () => {
-      if (!activeEpisode || document.hidden) return;
+      if (!activeEpisode || document.hidden || polling) return;
+      polling = true;
       try {
-        const own = await activeEpisode;
+        const activation = activeEpisode;
+        const own = await activation;
+        const pressure = await recentPressure().catch(() => null);
         const held = await activeEpisodes(false);
+        if (activation !== activeEpisode || document.hidden) return;
         held.delete(own);
-        const released = previous && [...previous].some(id=>!held.has(id));
+        let released = previous && [...previous].some(id=>!held.has(id));
+        if (Number.isSafeInteger(pressure?.at) && pressure.at > lastPressure &&
+            pressure.at <= Date.now() && Array.isArray(pressure.keys)) {
+          lastPressure = pressure.at;
+          released ||= pressure.keys.slice(0,128).some(id=>id !== own && !held.has(id));
+        }
         previous = held;
         if (released) roomAvailable();
-      } catch (_) {}
+      } catch (_) {} finally { polling = false; }
     },5000);
   }
 
@@ -618,7 +723,7 @@
     activeEpisode = null;
     episode = undefined;
     const data = document.documentElement?.dataset;
-    if (data) for (const k of ["ybDiskState","ybDiskId","ybDiskSeconds","ybDiskTarget","ybDiskUrl","ybCacheRanges","ybCacheRangesUrl"]) delete data[k];
+    if (data) for (const k of ["ybPlayerId","ybNextId","ybPlayable","ybDiskState","ybDiskId","ybDiskSeconds","ybDiskTarget","ybDiskUrl","ybCacheRanges","ybCacheRangesUrl"]) delete data[k];
   }
   if (site) document.addEventListener("yb-player-reset",resetSite);
 
@@ -650,6 +755,7 @@
         if (this.enabled && !storageUnavailable) key = keyFor(context);
       } catch (_) { storageUnavailable = true; }
       const { start, duration, type } = context.frag || {};
+      if(type==="audio") document.documentElement.dataset.ybSeparateAudio="1";
       const end = start + duration;
       const activation = activeEpisode;
       const nextActivation = activeNextEpisode;
@@ -709,8 +815,11 @@
           ...networkCallbacks,
           onSuccess: (response, stats, loadedContext, details) => {
             const { data } = response;
-            if (key && data instanceof ArrayBuffer && data.byteLength > 0 && data.byteLength <= MAX_FRAGMENT_BYTES) {
+            if (key && (!context.rangeEnd || data?.byteLength===context.rangeEnd-(context.rangeStart||0)) && data instanceof ArrayBuffer && data.byteLength > 0 && data.byteLength <= MAX_FRAGMENT_BYTES) {
               const payloadSize = data.byteLength;
+              const d=document.documentElement.dataset;
+              if(coverage && isCurrentActivation(activation) && d.ybDiskTarget)
+                d.ybSampleBytes=String(Math.round(payloadSize/duration*Number(d.ybDiskTarget)));
               const elapsed = stats.loading
                 ? stats.loading.end - stats.loading.start
                 : stats.tload - stats.trequest;
@@ -726,7 +835,10 @@
                     }
                     return;
                   }
-                  if (bytes === undefined) return;
+                  if (bytes === undefined) {
+                    if(reason==="cache-full") document.documentElement.dataset.ybCacheStatus="full";
+                    return;
+                  }
                   publishCache(bytes);
                   if (freedRoom) notifyForeground("yummy-buffer:cache-room", { freeBytes: freedRoom });
                   scheduleCoverage();
@@ -765,9 +877,23 @@
         clearTimeout(pending.timer);
         this.pending = null;
         if (!entry) {
+          if (!prefetch && !site?.target && diskQueue && type==="main" && navigator.onLine===false) {
+            // No error retry storm, ABR downswitch or forced seek at an offline hole.
+            this.pending=pending;
+            pending.wake=()=>{
+              if(this.pending!==pending)return;
+              pending.wake=null;
+              get(key).then(finish,()=>finish());
+            };
+            window.addEventListener("online",pending.wake,{once:true});
+            return;
+          }
           loadFromNetwork();
           return;
         }
+        const meta=document.documentElement.dataset;
+        if(coverage && meta.ybDiskTarget && !meta.ybSampleBytes && isCurrentActivation(activation))
+          meta.ybSampleBytes=String(Math.round(entry.data.byteLength/duration*Number(meta.ybDiskTarget)));
         const end = performance.now();
         const elapsed = Number.isFinite(entry.elapsed) ? Math.max(50, entry.elapsed) : 250;
         const start = end - elapsed;
@@ -787,7 +913,8 @@
         }
         callbacks.onSuccess({ url: context.url, data: entry.data }, stats, context, null);
       };
-      pending.timer = setTimeout(finish, READ_TIMEOUT);
+      // Already inventoried fragments should not be fetched twice on a slow disk.
+      if (!diskQueue?.has(key)) pending.timer=setTimeout(finish,readBudget());
       get(key).then(finish, () => finish());
     }
 
@@ -798,6 +925,7 @@
         this.delegate.abort();
         return;
       }
+      if(pending.wake) window.removeEventListener("online",pending.wake);
       clearTimeout(pending.timer);
       this.pending = null;
       this.stats.aborted = true;
@@ -806,6 +934,7 @@
 
     destroy() {
       this.endNetwork?.();
+      if(this.pending?.wake) window.removeEventListener("online",this.pending.wake);
       if (this.pending) clearTimeout(this.pending.timer);
       this.pending = null;
       this.delegate.destroy();
