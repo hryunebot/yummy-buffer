@@ -4,6 +4,13 @@
   // HLS.js attaches the parsed playlist to the context inside its success callback.
   // The exact fragment objects identify the rendition, even for two levels numbered 0.
   const playlists = new WeakMap();
+  const adaptive = new WeakSet();
+  function adaptiveVod(config, frag) {
+    const details = playlists.get(frag);
+    return adaptive.has(config) && details?.live === false && details.fragments.length > 1 &&
+      details.fragments[0] === frag && details.fragments.every(f=>f && !f.gap && !f.encrypted &&
+        !f.decryptdata?.method && !f.initSegment && f.type==="main");
+  }
   function remember(details) {
     if (details?.live !== false || !Array.isArray(details.fragments)) return;
     for (const frag of details.fragments) {
@@ -14,6 +21,7 @@
   }
   class PlaylistLoader {
     constructor(config) {
+      this.config = config;
       this.delegate = new config.loader(config);
     }
     get stats() { return this.delegate.stats; }
@@ -23,9 +31,17 @@
     getCacheAge() { return this.delegate.getCacheAge?.() ?? null; }
     getResponseHeader(name) { return this.delegate.getResponseHeader?.(name) ?? null; }
     load(context, options, callbacks) {
+      const config = this.config;
       this.delegate.load(context, options, {
         ...callbacks,
         onSuccess(...args) {
+          if (context.type === "manifest") {
+            const text = args[0]?.data;
+            if (typeof text === "string" && !text.includes("#EXT-X-SESSION-KEY:") &&
+                text.indexOf("#EXT-X-STREAM-INF:") !== text.lastIndexOf("#EXT-X-STREAM-INF:")) {
+              adaptive.add(config);
+            } else adaptive.delete(config);
+          }
           callbacks.onSuccess(...args);
           remember(context.levelDetails);
         },
@@ -90,6 +106,7 @@
       const fail = () => reject(new Error("network"));
       abort = () => { fail(); loader.abort(); };
       signal.addEventListener("abort", abort, { once: true });
+      if (item.duration>0) job.onRequest?.(job.activation);
       loader.load(item.context, { ...patientOptions(job.options,true), maxRetry: 0 }, {
         onSuccess(response) {
           const bytes = response?.data?.byteLength;
@@ -110,7 +127,7 @@
     });
   }
 
-  function create({ hidden, inventory, write, publish, current, maxBytes, heldFull }) {
+  function create({ hidden, inventory, write, publish, current, maxBytes, heldFull, onRequest }) {
     let job;
     let controller;
     let canRun = hidden;
@@ -335,7 +352,7 @@
           publish({ state: "unsupported", reason: "unsupported-loader", revision, seconds: 0, target: 0 });
           return;
         }
-        job = { ...plan, activation, config, options, attempts: 0, retryAt: 0, seconds: 0 };
+        job = { ...plan, activation, config, options, onRequest, attempts: 0, retryAt: 0, seconds: 0 };
         report("waiting");
         refresh();
         resume();
@@ -364,8 +381,21 @@
     });
     window.addEventListener("pagehide", () => { stopped = true; pause(); if (job) job.pending = null; });
     window.addEventListener("pageshow", () => { stopped = false; });
-    return { observe, pause, refresh, has:key=>job?.present?.has(key)===true };
+    function cleared() {
+      if (hidden || !job || !current(job.activation)) return;
+      // Drop pre-clear snapshots, retries and uncommitted payloads. Return
+      // control to the visible episode before the next queue can restart.
+      sequence++;
+      pause();
+      invalidate();
+      job.present = null;
+      job.pending = null;
+      job.seconds = job.attempts = job.retryAt = 0;
+      revision++;
+      report("waiting");
+    }
+    return { observe, pause, refresh, cleared, has:key=>job?.present?.has(key)===true };
   }
 
-  globalThis.YummyEpisodeCache = Object.freeze({ create, PlaylistLoader, remember, patientOptions });
+  globalThis.YummyEpisodeCache = Object.freeze({ create, PlaylistLoader, remember, patientOptions, adaptiveVod });
 })();

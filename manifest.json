@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Yummy Buffer Universal",
-  "version": "3.1.6",
+  "version": "3.1.7",
   "options_ui": {
     "page": "popup.html",
     "open_in_tab": false

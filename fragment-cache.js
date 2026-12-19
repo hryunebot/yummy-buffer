@@ -504,6 +504,12 @@
         activeNextEpisode = diskKey(next.href);
       }
       const d=document.documentElement.dataset;
+      if (oldSeason && !prefetch) {
+        d.ybMediaReads = "0";
+        d.ybMediaRequests = "0";
+        delete d.ybPlanChanged;
+        priorPlan = undefined;
+      }
       delete d.ybPlayerId;
       delete d.ybNextId;
       delete d.ybPlayable;
@@ -604,7 +610,7 @@
   const diskQueue = (!prefetch || fullProbe) && (site?.inline || window.parent !== window) &&
     (site || ["https://old.yummyani.me", "https://old.yummy-ani.me"].includes(parentSite)) &&
     globalThis.YummyEpisodeCache?.create({ hidden: fullProbe, inventory, write: writeBackground, publish: publishDisk,
-      current: isCurrentActivation, maxBytes: MAX_FRAGMENT_BYTES,
+      current: isCurrentActivation, maxBytes: MAX_FRAGMENT_BYTES, onRequest:mediaRequest,
       heldFull: () => !prefetch && document.documentElement.dataset.ybCacheStatus==="full" && guardedIds().length>0 });
 
   // A Kodik iframe is replaced on an episode click. This tab's session
@@ -613,7 +619,12 @@
     ["https://old.yummyani.me","https://old.yummy-ani.me"].includes(parentSite);
   const PLANS = "yb:plans:1", VISIT = "yb:visit:1", GRACE = "yb:jump:1";
   const isId = x => typeof x==="string" && /^[a-f0-9]{64}$/.test(x);
-  let lastPlan, graceTimer, auditTimer, auditSequence=0, requested;
+  let lastPlan, priorPlan, graceTimer, auditTimer, auditSequence=0, requested;
+  function mediaRequest(activation) {
+    if (!oldSeason || prefetch || !isCurrentActivation(activation)) return;
+    const d=document.documentElement.dataset;
+    d.ybMediaRequests=String((Number(d.ybMediaRequests)||0)+1);
+  }
   function readTab(key) {
     try { return JSON.parse(sessionStorage.getItem(key)); } catch { return null; }
   }
@@ -674,9 +685,19 @@
         if (!duration) inits.set(context.frag,i);
         return [duration,inits.get(context.frag.initSegment)??-1];
       });
+      const plans=tabPlans();
+      if (!prefetch) {
+        // Compare with the plan seen before playback. A temporary startup
+        // level must not replace our baseline for subsequent comparisons.
+        if (priorPlan===undefined) priorPlan=plans.find(p=>p?.id===id && Array.isArray(p.keys))?.keys || null;
+        const d=document.documentElement.dataset;
+        if (priorPlan && (priorPlan.length!==keys.length || keys.some((key,i)=>key!==priorPlan[i]))) {
+          d.ybPlanChanged="1";
+        } else delete d.ybPlanChanged;
+      }
       const rows=[{id,n,keys,times}];
       let size=keys.length;
-      for(const row of tabPlans()){
+      for(const row of plans){
         if (!isId(row?.id) || !Array.isArray(row.keys) || row.id===id) continue;
         if (size+row.keys.length>14000 || rows.length===16) break;
         rows.push(row);
@@ -746,10 +767,18 @@
     bus.onmessage=({data})=>{
       if(prefetch || site?.target || !activeEpisode)return;
       if(data==="clear" && oldSeason) {
+        diskQueue.cleared();
+        auditSequence++;
+        clearTimeout(auditTimer);
+        auditTimer=null;
+        if (requested) notifyForeground("yb:cleared",{token:requested});
+        requested=null;
         writeTab(PLANS,[]);
         writeTab(GRACE,null);
         writeTab(VISIT,null);
         lastPlan=null;
+        priorPlan=undefined;
+        delete document.documentElement.dataset.ybPlanChanged;
       }
       if(data==="clear" || data==="evicted") scheduleAudit(0);
       if(data==="clear"||data==="release"||data==="all") {
@@ -881,6 +910,10 @@
   }
   if (site) document.addEventListener("yb-player-reset",resetSite);
 
+  // A hidden HLS engine can start with a bandwidth sample at a different
+  // level. Give it just the opening TS fragment before planning a whole
+  // episode. Use its own loader, credentials, headers and rendition choice.
+  let startupSample = false, startupFallback;
   class CachedFragmentLoader {
     constructor(config) {
       this.config = config;
@@ -920,16 +953,35 @@
         this.stats.aborted = true;
         callbacks.onAbort?.(this.stats, context, null);
       };
-      if (key && diskQueue && type === "main") {
-        diskQueue.observe(context, this.config, config, episode, activation);
-      }
+      const observe = () => diskQueue.observe(context, this.config, config, episode, activation);
       if (fullProbe) {
-        // Let the native player open its playlist. The disk queue handles all media
-        // (including the initialization fragment) without decoding a second episode.
-        if (!key || !diskQueue || type !== "main") reportPrefetch("failed", "unsupported-loader");
+        if (!key || !diskQueue || type !== "main") {
+          reportPrefetch("failed", "unsupported-loader");
+          abortRequest();
+          return;
+        }
+        clearTimeout(startupFallback);
+        if (oldSeason && !startupSample && coverage && start < 0.05 && context.frag.sn !== "initSegment") {
+          const pending = this.pending = { context, callbacks };
+          // The parser registers the fragment after the playlist callback.
+          queueMicrotask(() => {
+            if (this.pending !== pending) return;
+            if (!globalThis.YummyEpisodeCache.adaptiveVod(this.config, context.frag)) {
+              this.pending = null;
+              observe();
+              abortRequest();
+              return;
+            }
+            startupSample = true;
+            this.prime(pending,key,config,activation,coverage,observe);
+          });
+          return;
+        }
+        observe();
         abortRequest();
         return;
       }
+      if (key && diskQueue && type === "main") observe();
       const loadFromNetwork = () => {
         const mainMedia = type === "main" && context.frag?.sn !== "initSegment";
         if (prefetch && !prefetchFinished && !key && mainMedia) {
@@ -1012,6 +1064,7 @@
         };
         try {
           const options = key && type==="main" ? globalThis.YummyEpisodeCache?.patientOptions?.(config) : null;
+          if (key && mainMedia) mediaRequest(activation);
           this.delegate.load(context, options || config, delegateCallbacks);
         } catch (error) {
           this.endNetwork?.();
@@ -1059,6 +1112,9 @@
         if (stats.loading) Object.assign(stats.loading, { start, first: start, end });
         if (entry.coverage) notePrepared(entry.coverage[1], entry.coverage[2]);
         if (!prefetch && isCurrentActivation(activation)) {
+          if (oldSeason && type==="main" && context.frag.sn!=="initSegment") {
+            meta.ybMediaReads=String((Number(meta.ybMediaReads)||0)+1);
+          }
           document.documentElement?.setAttribute("data-yb-cache-hits", String(++cachedHits));
           if (entry.prefetched) {
             document.documentElement?.setAttribute("data-yb-prefetched-hits", String(++prefetchedHits));
@@ -1068,8 +1124,67 @@
         callbacks.onSuccess({ url: context.url, data: entry.data }, stats, context, null);
       };
       // Already inventoried fragments should not be fetched twice on a slow disk.
-      if (!diskQueue?.has(key)) pending.timer=setTimeout(finish,readBudget());
+      if (!diskQueue?.has(key)) pending.timer=setTimeout(()=>{
+        // At startup the index can finish before the larger payload does.
+        // Only fall through if it still isn't a known hit.
+        if (this.pending !== pending) return;
+        if (oldSeason && diskQueue?.has(key)) pending.timer=setTimeout(finish,5000);
+        else finish();
+      },readBudget());
       get(key).then(finish, () => finish());
+    }
+
+    async prime(pending,key,config,activation,coverage,observe) {
+      const {context,callbacks} = pending;
+      const valid = () => this.pending === pending && isCurrentActivation(activation);
+      const fail = (reason,required) => {
+        if (!valid()) return;
+        this.pending = null;
+        reportPrefetch("failed",reason,required);
+        this.stats.aborted = true;
+        callbacks.onAbort?.(this.stats,context,null);
+      };
+      const deliver = (response,stats,details) => {
+        if (!valid()) return;
+        this.pending = null;
+        // Some players pause after one segment. Don't wait indefinitely.
+        startupFallback = setTimeout(() => {
+          if (isCurrentActivation(activation)) observe();
+        }, 3500);
+        callbacks.onSuccess(response,stats,context,details);
+      };
+      try {
+        const hit = await get(key);
+        if (!valid()) return;
+        if (hit) {
+          const end=performance.now(), start=end-Math.max(50,hit.elapsed || 250);
+          const stats=this.stats;
+          Object.assign(stats,{aborted:false,loaded:hit.data.byteLength,total:hit.data.byteLength,
+            trequest:start,tfirst:start,tload:end});
+          if (stats.loading) Object.assign(stats.loading,{start,first:start,end});
+          return deliver({url:context.url,data:hit.data},stats,null);
+        }
+        if (navigator.onLine === false) return fail("network");
+        pending.loading = true;
+        this.delegate.load(context,globalThis.YummyEpisodeCache.patientOptions(config,true),{
+          onSuccess: async (response,stats,ctx,details) => {
+            if (!valid()) return;
+            const {data} = response;
+            if (!(data instanceof ArrayBuffer) || !data.byteLength || data.byteLength>MAX_FRAGMENT_BYTES ||
+                (context.rangeEnd && data.byteLength!==context.rangeEnd-(context.rangeStart||0))) {
+              return fail("unsupported-loader");
+            }
+            const elapsed = stats.loading ? stats.loading.end-stats.loading.start : stats.tload-stats.trequest;
+            let result;
+            try {
+              result=await writeBackground(key,{data,elapsed,coverage,savedAt:Date.now()},activation);
+            } catch (e) {return fail(e.name==="QuotaExceededError"?"quota":"storage");}
+            if (result.bytes===undefined) return fail(result.reason||"storage",data.byteLength);
+            deliver(response,stats,details);
+          },
+          onTimeout:()=>fail("network"), onError:()=>fail("network"), onAbort:()=>fail("network")
+        });
+      } catch { fail("storage"); }
     }
 
     abort() {
@@ -1082,6 +1197,7 @@
       if(pending.wake) window.removeEventListener("online",pending.wake);
       clearTimeout(pending.timer);
       this.pending = null;
+      if (pending.loading) this.delegate.abort();
       this.stats.aborted = true;
       pending.callbacks.onAbort?.(this.stats, pending.context, null);
     }

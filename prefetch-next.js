@@ -449,6 +449,11 @@
     frame.tabIndex = -1;
     frame.setAttribute("aria-hidden", "true");
     frame.style.cssText = "position:fixed;left:-10000px;top:0;width:640px;height:360px;border:0;pointer-events:none";
+    // Let size-capped players see the same viewport as the visible episode.
+    if (player.clientWidth > 0 && player.clientHeight > 0) {
+      frame.style.width = player.clientWidth + "px";
+      frame.style.height = player.clientHeight + "px";
+    }
     frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
     frame.setAttribute("allow", "autoplay");
     const referrerPolicy = player.getAttribute("referrerpolicy");
@@ -627,6 +632,13 @@
     if (!player || event.source !== player.contentWindow || event.origin !== candidate?.origin ||
         event.data?.episode !== candidate.episode) return;
     if (event.data.type === "yb:inventory") return receiveInventory(event.data);
+    if (event.data.type === "yb:cleared" && ticket && event.data.token === ticket) {
+      resetPreparation();
+      playback=null;
+      needPlaybackUpdate=true;
+      refresh();
+      return;
+    }
     if (event.data.type === "yummy-buffer:cache-released" && failureReason === "cache-full") {
       failures = 0; failureReason = ""; neededCacheBytes = 0; retryOnPause = true; refresh(); return;
     }

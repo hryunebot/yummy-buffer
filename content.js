@@ -849,6 +849,11 @@
     if (cacheStatus === "error") details.push("Помилка запису кешу");
     const recoveries = frameWatchers.get(video)?.attempts;
     if (recoveries) details.push(`Спроб відновлення: ${recoveries}`);
+    if (d.ybMediaReads!=null && d.ybMediaRequests!=null) {
+      details.push("Відео з кешу YB: "+(Number(d.ybMediaReads)||0)+
+        " · Запитів поза кешем YB: "+(Number(d.ybMediaRequests)||0));
+      if (d.ybPlanChanged==="1") details.push("Змінився список фрагментів (якість або адреси)");
+    }
     const preparedHits = Number(root.getAttribute("data-yb-prefetched-hits"));
     if (preparedHits > 0) details.push(`Із підготовленого кешу: ${preparedHits}`);
     const target = !external || confirmed ? ` з ${format(targetSeconds)}` : "";
