@@ -414,7 +414,7 @@
       const usage = state.get("bytes");
       let committedBytes;
       let reason;
-      let previousBytes;
+      let previousBytes, evicted=false;
       usage.onsuccess = () => {
         let bytes = usage.result || 0;
         previousBytes = bytes;
@@ -462,9 +462,10 @@
               reason = "cache-full";
               return;
             }
+            evicted=freed>0;
             bytes -= freed;
             writeEntry();
-          },new Set((manual.result||[]).flat().filter(Boolean)));
+          },new Set([...(manual.result||[]).flat().filter(Boolean), ...guardedIds()]));
           if (hiddenLocks) readLeases(state,pinned,true,evictUnpinned,owners);
           else evictUnpinned();
         };
@@ -472,7 +473,8 @@
         else evict(0);
       };
       transaction.oncomplete = () => {
-        if(committedBytes!==undefined && prior.result===undefined) bus?.postMessage("changed");
+        if(committedBytes!==undefined && prior.result===undefined) bus?.postMessage(evicted?"evicted":"changed");
+        if(evicted) scheduleAudit();
         resolve({ bytes: committedBytes, reason, freedRoom: committedBytes < previousBytes ? MAX_BYTES - committedBytes : 0 });
       };
       transaction.onabort = () => reject(transaction.error || new Error("Fragment write aborted"));
@@ -491,6 +493,8 @@
       episode = player.href;
       activeEpisode = diskKey(episode);
       pinEpisode(activeEpisode);
+      visit(player,activeEpisode);
+      scheduleAudit(0);
       activeNextEpisode = null;
       const number = Number(player.searchParams.get("episode"));
       if (!prefetch && player.pathname.startsWith("/season/") && Number.isSafeInteger(number) && number > 0) {
@@ -541,8 +545,9 @@
     return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
   }
 
-  async function inventory(items) {
+  async function inventory(items, activation) {
     const keys = await Promise.all(items.map(item => item.hash ??= diskKey(item.key)));
+    rememberPlan(items,keys,activation);
     const db = await openDatabase();
     return new Promise((resolve, reject) => {
       const tx = db.transaction("fragments");
@@ -599,13 +604,154 @@
   const diskQueue = (!prefetch || fullProbe) && (site?.inline || window.parent !== window) &&
     (site || ["https://old.yummyani.me", "https://old.yummy-ani.me"].includes(parentSite)) &&
     globalThis.YummyEpisodeCache?.create({ hidden: fullProbe, inventory, write: writeBackground, publish: publishDisk,
-      current: isCurrentActivation, maxBytes: MAX_FRAGMENT_BYTES });
+      current: isCurrentActivation, maxBytes: MAX_FRAGMENT_BYTES,
+      heldFull: () => !prefetch && document.documentElement.dataset.ybCacheStatus==="full" && guardedIds().length>0 });
+
+  // A Kodik iframe is replaced on an episode click. This tab's session
+  // remembers only hashes and timings, never media, signed links or tokens.
+  const oldSeason = !site && diskQueue && location.pathname.startsWith("/season/") &&
+    ["https://old.yummyani.me","https://old.yummy-ani.me"].includes(parentSite);
+  const PLANS = "yb:plans:1", VISIT = "yb:visit:1", GRACE = "yb:jump:1";
+  const isId = x => typeof x==="string" && /^[a-f0-9]{64}$/.test(x);
+  let lastPlan, graceTimer, auditTimer, auditSequence=0, requested;
+  function readTab(key) {
+    try { return JSON.parse(sessionStorage.getItem(key)); } catch { return null; }
+  }
+  function writeTab(key, value) {
+    try { sessionStorage.setItem(key,JSON.stringify(value)); } catch {}
+  }
+  function tabPlans() {
+    const rows=readTab(PLANS);
+    return Array.isArray(rows) ? rows.slice(0,16) : [];
+  }
+  function guardedIds() {
+    if (!oldSeason) return [];
+    const grace=readTab(GRACE);
+    const remaining=grace?.until-Date.now();
+    if (!(remaining>0 && remaining<=90000) || !Array.isArray(grace.ids)) return [];
+    if (!prefetch && !graceTimer) {
+      graceTimer=setTimeout(()=>{
+        graceTimer=null;
+        if (!guardedIds().length && activeEpisode) {
+          delete document.documentElement.dataset.ybCacheStatus;
+          roomAvailable();
+        }
+      },remaining+50);
+    }
+    return grace.ids.slice(0,6).filter(isId);
+  }
+  function visit(player, activation) {
+    if (!oldSeason) return;
+    const n=Number(player.searchParams.get("episode"));
+    if (!Number.isSafeInteger(n) || n<1) return;
+    activation.then(id=>{
+      if (!isCurrentActivation(activation)) return;
+      const last=readTab(VISIT);
+      if (!prefetch) {
+        // The FIRST write of the new episode can otherwise reclaim the
+        // previous queue under pressure, before the parent gets a report.
+        if (last && Math.abs(n-last.n)>1 && Array.isArray(last.ids) && last.ids.length &&
+            !guardedIds().length) {
+          writeTab(GRACE,{until:Date.now()+90000,ids:last.ids.slice(0,6).filter(isId)});
+        }
+        writeTab(VISIT,{n,ids:[id]});
+        guardedIds();
+      } else if (fullProbe && Array.isArray(last?.ids) && n>last.n && n<=last.n+5) {
+        last.ids[n-last.n]=id;
+        writeTab(VISIT,{n:last.n,ids:last.ids.slice(0,6)});
+      }
+    }).catch(()=>{});
+  }
+  function rememberPlan(items, keys, activation) {
+    if (!oldSeason || lastPlan===items || !activation || !keys.length ||
+        keys.length>4096 || !isCurrentActivation(activation)) return;
+    lastPlan=items;
+    const n=Number(new URL(episode).searchParams.get("episode"));
+    activation.then(id=>{
+      if (!isCurrentActivation(activation) || lastPlan!==items || !isId(id)) return;
+      const inits=new Map();
+      const times=items.map(({duration,context},i)=>{
+        if (!duration) inits.set(context.frag,i);
+        return [duration,inits.get(context.frag.initSegment)??-1];
+      });
+      const rows=[{id,n,keys,times}];
+      let size=keys.length;
+      for(const row of tabPlans()){
+        if (!isId(row?.id) || !Array.isArray(row.keys) || row.id===id) continue;
+        if (size+row.keys.length>14000 || rows.length===16) break;
+        rows.push(row);
+        size+=row.keys.length;
+      }
+      writeTab(PLANS,rows);
+    }).catch(()=>{});
+  }
+  function scheduleAudit(delay=250) {
+    if(!oldSeason || prefetch || !requested || !activeEpisode || auditTimer) return;
+    auditTimer=setTimeout(()=>{
+      auditTimer=null;
+      audit(requested).catch(()=>{});
+    },delay);
+  }
+  async function audit(token) {
+    const activation=activeEpisode, turn=++auditSequence;
+    if(!activation || !isCurrentActivation(activation)) return;
+    const rows=[];
+    for (const row of tabPlans()) {
+      if (!Number.isSafeInteger(row?.n) || row.n<1 || !isId(row.id) ||
+          !Array.isArray(row.keys) || !row.keys.length || row.keys.length>4096 ||
+          !Array.isArray(row.times) || row.times.length!==row.keys.length) continue;
+      // Match the player's exact season, origin, voice and sorted options.
+      const u=new URL(episode);
+      if (Number(u.searchParams.get("episode"))===row.n) continue;
+      u.searchParams.set("episode",String(row.n));
+      if (await diskKey(u.href)===row.id) rows.push(row);
+    }
+    const results=[];
+    if (rows.length) {
+      const db=await openDatabase();
+      const found=await new Promise((resolve,reject)=>{
+        const tx=db.transaction("fragments");
+        const keys=tx.objectStore("fragments").getAllKeys();
+        tx.oncomplete=()=>resolve(new Set(keys.result));
+        tx.onabort=()=>reject(tx.error);
+      });
+      for(const {n,id,keys,times} of rows) {
+        let seconds=0, duration=0, complete=true;
+        for(let i=0;i<keys.length;i++){
+          const [length,init]=times[i];
+          if (!Number.isFinite(length) || length<0) {duration=0;break;}
+          duration+=length;
+          if(found.has(keys[i]) && (init===-1 || found.has(keys[init]))) seconds+=length;
+          else complete=false;
+        }
+        if(seconds>0 && duration>=seconds) results.push({n,id,seconds,duration,complete});
+      }
+    }
+    if (token!==requested || turn!==auditSequence || !isCurrentActivation(activation)) return;
+    window.parent.postMessage({type:"yb:inventory",episode:Number(new URL(episode).searchParams.get("episode")),
+      token,results},parentSite);
+  }
+  if (oldSeason && !prefetch) window.addEventListener("message",event=>{
+    const msg=event.data;
+    if(event.source!==window.parent || event.origin!==parentSite || msg?.type!=="yb:inspect" ||
+       msg.episode!==Number(new URL(location.href).searchParams.get("episode")) ||
+       typeof msg.token!=="string" || msg.token.length>64)return;
+    requested=msg.token;
+    scheduleAudit(0);
+  });
 
   let bus;
   try {
     bus=new BroadcastChannel("yb:fragments:3");
     bus.onmessage=({data})=>{
       if(prefetch || site?.target || !activeEpisode)return;
+      if(data==="clear" && oldSeason) {
+        writeTab(PLANS,[]);
+        writeTab(GRACE,null);
+        writeTab(VISIT,null);
+        lastPlan=null;
+      }
+      if(data==="clear" || data==="evicted") scheduleAudit(0);
       if(data==="clear"||data==="release"||data==="all") {
         delete document.documentElement.dataset.ybCacheStatus;
         roomAvailable();
@@ -617,6 +763,13 @@
   // title is active. Only the matching embedding page may send these IDs.
   function keepEpisodes(ids) {
     const eligible = new Set(ids);
+    if (oldSeason && ids.length) {
+      const current=readTab(VISIT);
+      if (current?.n===Number(new URL(location.href).searchParams.get("episode")) && Array.isArray(current.ids)) {
+        ids.forEach((id,i)=>current.ids[i+1]=id);
+        writeTab(VISIT,current);
+      }
+    }
     for (const [id,release] of kept) {
       if (!eligible.has(id)) { release(); kept.delete(id); }
     }
@@ -663,6 +816,7 @@
   let revision = 0;
   function roomAvailable() {
     const data = document.documentElement.dataset;
+    if (data.ybCacheStatus==="full") delete data.ybCacheStatus;
     data.ybRoomRevision = String(++revision);
     if (data.ybDiskState === "failed" && data.ybDiskReason === "cache-full") {
       document.dispatchEvent(new Event("yb-disk-retry"));

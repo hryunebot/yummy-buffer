@@ -110,7 +110,7 @@
     });
   }
 
-  function create({ hidden, inventory, write, publish, current, maxBytes }) {
+  function create({ hidden, inventory, write, publish, current, maxBytes, heldFull }) {
     let job;
     let controller;
     let canRun = hidden;
@@ -160,7 +160,7 @@
       if (hidden || !active || !current(active.activation)) return;
       const tag=++sequence;
       try {
-        const hits=await inventory(active.items);
+        const hits=await inventory(active.items,active.activation);
         if (tag===sequence) snapshot(active,hits);
       } catch (_) { if(tag===sequence) invalidate(); }
     }
@@ -202,7 +202,7 @@
 
     async function run(active, signal) {
       const valid = () => !signal.aborted && current(active.activation) && active === job;
-      const saved = await inventory(active.items);
+      const saved = await inventory(active.items,active.activation);
       if (!valid()) return;
       const missing = order(active,saved);
       // Keep at most one bounded fragment in this job. Another tab may have
@@ -246,7 +246,7 @@
         active.attempts = 0;
         report("loading");
       }
-      const verified = await inventory(active.items);
+      const verified = await inventory(active.items,active.activation);
       if (!valid()) return;
       if (!verified.every(Boolean)) {
         active.seconds = verified.reduce((total, hit, i) => total + (hit ? active.items[i].duration : 0), 0);
@@ -260,6 +260,10 @@
     function resume() {
       if (stopped || !canRun || !job || controller || job.state !== "waiting" ||
           !current(job.activation) || document.hidden || Date.now() < job.retryAt) return;
+      if (heldFull?.()) {
+        report("failed","cache-full");
+        return;
+      }
       if (offline()) {
         if (job.reason !== "offline") report("waiting","offline");
         return;

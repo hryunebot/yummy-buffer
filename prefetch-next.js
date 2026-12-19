@@ -65,8 +65,8 @@
   let needPlaybackUpdate = offline();
   let previewNeedsReport = false;
   let compact = false;
-  let nextButton;
-  let indicator;
+  let following = [];
+  const indicators = new Map();
   let player = null;
   let candidate = null;
   let playback = null;
@@ -111,42 +111,147 @@
     refresh();
   });
 
-  function clock(seconds) {
-    const tenths = target < 10 ? Math.floor(seconds * 10) % 10 : 0;
+  function clock(seconds, duration = target) {
+    const tenths = duration < 10 ? Math.floor(seconds * 10) % 10 : 0;
     return Math.floor(seconds / 60) + ":" + String(Math.floor(seconds % 60)).padStart(2, "0") +
       (tenths ? "," + tenths : "");
   }
 
-  function paintNextButton(text) {
-    if (indicator && (indicator.button !== nextButton || !text || !indicator.bar.isConnected)) {
-      const { button, bar, title, position } = indicator;
+  // The catalogue is a checked snapshot of this player, independent of
+  // which episode happens to be playing. A reply from an old iframe or
+  // selection must never mark another title as ready.
+  let ticket;
+  let catalog = new Map();
+  function inspectQueue() {
+    if (!enabled || !player?.contentWindow || !candidate || ticket) return;
+    ticket=crypto.randomUUID();
+    player.contentWindow.postMessage({type:"yb:inspect",episode:candidate.episode,token:ticket},candidate.origin);
+  }
+
+  function receiveInventory(message) {
+    if (!ticket || message.token!==ticket || !Array.isArray(message.results) || message.results.length>16) return;
+    const fresh=new Map();
+    for(const row of message.results) {
+      if(!Number.isSafeInteger(row?.n) || row.n<1 || row.n===candidate.episode ||
+          typeof row.id!=="string" || !/^[a-f0-9]{64}$/.test(row.id) ||
+          !Number.isFinite(row.duration) || !Number.isFinite(row.seconds) ||
+          row.seconds<=0 || row.seconds>row.duration) continue;
+      fresh.set(row.n,{id:row.id,seconds:row.seconds,duration:row.duration,
+        complete:row.complete===true && row.seconds===row.duration});
+    }
+    catalog=fresh;
+    const hole=completed.findIndex((item,i)=>{
+      const checked=catalog.get(candidate.episode+1+i);
+      return !checked?.complete || checked.id!==item.id;
+    });
+    if (hole>=0) {
+      clearStage();
+      completed.length=hole;
+      stage=hole;
+      full=extended=true;
+      target=0;
+      pinCompleted();
+    }
+    refresh();
+  }
+
+  function restorePrefix() {
+    // Only skip probes for a consecutive, verified prefix. Later episodes
+    // may stay visible while the first incomplete episode is repaired.
+    const start=completed.length;
+    while(completed.length<available) {
+      const item=catalog.get(candidate.episode+completed.length+1);
+      if (!item?.complete || completed.some(saved=>saved.id===item.id)) break;
+      completed.push({id:item.id,seconds:item.seconds});
+    }
+    if (completed.length>start) {
+      clearStage();
+      full=extended=true;
+      stage=-1;
+      pinCompleted();
+    }
+  }
+
+  // Each verified episode owns a full bar. Only the current probe owns a
+  // moving one. Reconcile by DOM node because the site can replace the strip.
+  function restoreButton(button, item) {
+    if (button.title === item.tooltip) {
+      if (item.title === null) button.removeAttribute("title");
+      else button.title = item.title;
+    }
+    if (item.position !== undefined && button.style.position === "relative") {
+      button.style.position = item.position;
+    }
+  }
+
+  function paintNextButtons(text) {
+    const wanted = new Map();
+    if (enabled && candidate && catalog.size) {
+      const strip=document.querySelector("#video.active .Yqy0 > .Y56k.pQCG")?.parentElement;
+      for (const button of strip?.querySelectorAll(":scope > .Y56k")||[]) {
+        const n=Number(button.textContent.trim());
+        const item=catalog.get(n);
+        if (!item || button.disabled || button.hidden || button.getAttribute("aria-disabled")==="true") continue;
+        const label=item.complete?"серія повністю в кеші":"частково в кеші";
+        wanted.set(button,{fraction:item.seconds/item.duration,
+          label:`Серія ${n} · ${label} · ${clock(item.seconds,item.duration)} / ${clock(item.duration,item.duration)}`});
+      }
+    }
+    if (text && enabled && candidate?.next) {
+      for (const [index, item] of completed.entries()) {
+        const button = following[index];
+        if (!button) continue;
+        const number = candidate.episode + index + 1;
+        const duration = clock(item.seconds, item.seconds);
+        wanted.set(button, { fraction: 1,
+          label: `Серія ${number} · серія повністю в кеші · ${duration} / ${duration}` });
+      }
+      const current = following[stage];
+      if (current && (!wanted.has(current) || seconds>0 || ready)) {
+        wanted.set(current,{fraction:target ? Math.min(seconds/target,1):0,label:text});
+      }
+    }
+
+    // A DOM clone includes our decorations but has a different identity.
+    // Restore the site's own tooltip before adopting its new buttons.
+    for (const bar of document.querySelectorAll("#video .Y56k > [data-yb-next-bar]")) {
+      const button = bar.parentElement;
+      if (indicators.get(button)?.bar === bar) continue;
+      const original = [...indicators.values()].find(item => item.tooltip === button.title);
+      if (original && !indicators.has(button)) restoreButton(button, original);
       bar.remove();
-      if (button.title === indicator.tooltip) {
-        if (title === null) button.removeAttribute("title");
-        else button.title = title;
-      }
-      if (position !== undefined && button.style.position === "relative") button.style.position = position;
-      indicator = null;
     }
-    if (!text || !nextButton) return;
-    if (!indicator) {
-      const bar = document.createElement("i");
-      bar.setAttribute("aria-hidden", "true");
-      bar.setAttribute("data-yb-next-bar", "");
-      bar.style.cssText = "position:absolute;inset:auto 4px 3px;height:3px;border-radius:2px;pointer-events:none;background:#fff3;overflow:hidden";
-      const fill = document.createElement("i");
-      fill.style.cssText = "display:block;height:100%;background:#57dcac;transform-origin:left;transition:transform .2s";
-      bar.append(fill);
-      indicator = { button: nextButton, title: nextButton.getAttribute("title"), bar, fill };
-      if (getComputedStyle(nextButton).position === "static") {
-        indicator.position = nextButton.style.position;
-        nextButton.style.position = "relative";
-      }
-      nextButton.append(bar);
+    for (const [button, item] of indicators) {
+      if (wanted.has(button) && item.bar.parentNode === button && item.fill.parentNode === item.bar) continue;
+      item.bar.remove();
+      restoreButton(button, item);
+      indicators.delete(button);
     }
-    indicator.fill.style.transform = "scaleX(" + (target ? Math.min(seconds / target, 1) : 0) + ")";
-    const tooltip = [indicator.title, text].filter(Boolean).join("\n");
-    if (indicator.tooltip !== tooltip) nextButton.title = indicator.tooltip = tooltip;
+    for (const [button, {fraction, label}] of wanted) {
+      let item = indicators.get(button);
+      if (!item) {
+        const bar = document.createElement("i");
+        bar.setAttribute("aria-hidden", "true");
+        bar.setAttribute("data-yb-next-bar", "");
+        bar.style.cssText = "position:absolute;inset:auto 4px 3px;height:3px;border-radius:2px;pointer-events:none;background:#fff3;overflow:hidden";
+        const fill = document.createElement("i");
+        fill.style.cssText = "display:block;height:100%;background:#57dcac;transform-origin:left;transition:transform .2s";
+        bar.append(fill);
+        item = { title: button.getAttribute("title"), bar, fill };
+        if (getComputedStyle(button).position === "static") {
+          item.position = button.style.position;
+          button.style.position = "relative";
+        }
+        indicators.set(button, item);
+        button.append(bar);
+      } else if (button.title !== item.tooltip) {
+        item.title = button.getAttribute("title");
+      }
+      item.fill.style.transform = "scaleX(" + fraction + ")";
+      const tooltip = [item.title, label].filter(Boolean).join("\n");
+      if (button.title !== tooltip) button.title = tooltip;
+      item.tooltip = tooltip;
+    }
   }
 
   function publish(state) {
@@ -182,11 +287,11 @@
       if (description.textContent !== message) description.textContent = message;
       retryButton.hidden = !failed;
       status.hidden = compact && !failed;
-      paintNextButton("");
+      paintNextButtons("");
       return;
     }
     if (description.textContent !== text) description.textContent = text;
-    paintNextButton(text);
+    paintNextButtons(text);
     retryButton.hidden = failures <= RETRY_DELAYS.length || (state !== "partial" && state !== "failed");
   }
 
@@ -288,6 +393,8 @@
   }
 
   function resetPreparation() {
+    ticket=undefined;
+    catalog.clear();
     resetNext();
     lastEdge = null;
     edgeChangedAt = 0;
@@ -433,7 +540,7 @@
   function refresh() {
     const page = readPage();
     available = page.following?.length || 0;
-    nextButton = page.following?.[0];
+    following = page.following || [];
     if (player !== page.player || candidate?.source !== page.candidate?.source ||
         candidate?.choices !== page.candidate?.choices || candidate?.next !== page.candidate?.next) {
       resetPreparation();
@@ -457,10 +564,7 @@
       extended = true;
       target = 0;
     }
-    if (full) {
-      chooseStage();
-      nextButton = page.following[stage];
-    }
+    if (full) { restorePrefix(); chooseStage(); }
     const remaining = Number.isFinite(playback?.duration) && Number.isFinite(playback?.time)
       ? Math.max(0, playback.duration - playback.time) : Infinity;
     const reserve = playback?.ahead || 0;
@@ -522,6 +626,7 @@
     // A WindowProxy can survive a same-origin iframe navigation. Verify the episode as well.
     if (!player || event.source !== player.contentWindow || event.origin !== candidate?.origin ||
         event.data?.episode !== candidate.episode) return;
+    if (event.data.type === "yb:inventory") return receiveInventory(event.data);
     if (event.data.type === "yummy-buffer:cache-released" && failureReason === "cache-full") {
       failures = 0; failureReason = ""; neededCacheBytes = 0; retryOnPause = true; refresh(); return;
     }
@@ -545,6 +650,7 @@
     if (playback?.diskRevision !== event.data.diskRevision ||
         (full && event.data.diskState !== "ready")) resetNext();
     playback = event.data;
+    if (playback.diskState) inspectQueue();
     previewNeedsReport = document.visibilityState !== "visible";
     if (!offline() && playback.confirmed && !playback.seeking && !playback.ended && playback.networkBusy !== true) {
       needPlaybackUpdate = false;
@@ -602,6 +708,9 @@
     refresh();
   });
   window.addEventListener("pagehide", () => {
+    catalog.clear();
+    paintNextButtons("");
+    following = [];
     resetPreparation();
     playback = null;
   });

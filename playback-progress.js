@@ -346,6 +346,58 @@
     restore("selected");
   }
 
+  // Offer a reversible, non-blocking jump. Never intercept the site's own click
+  // or apply the old time to a different translation or season.
+  let jumpOffer;
+  function dismissJump() {
+    if (!jumpOffer) return;
+    clearTimeout(jumpOffer.timer);
+    jumpOffer.button.remove();
+    jumpOffer=null;
+  }
+
+  function jumpScope(player) {
+    if (!player || player.provider || !player.url.pathname.startsWith("/season/")) return "";
+    const u=new URL(player.url);
+    for (const k of ["episode","start_from","skip_button","hide_resume_button"]) u.searchParams.delete(k);
+    u.searchParams.sort();
+    u.hash="";
+    return u.href;
+  }
+
+  function rememberJump(node) {
+    dismissJump();
+    if (!node || restoring || !position || node.disabled || node.hidden ||
+        node.getAttribute("aria-disabled")==="true") return;
+    const from=currentSelection(), to=episodeNumber(node);
+    const scope=jumpScope(activePlayer());
+    if (!scope || !sameSelection(position,from) || !to || Math.abs(from.episode-to)<2) return;
+    const old={...position};
+    const button=document.createElement("button");
+    button.type="button";
+    button.dataset.ybReturnEpisode=String(old.episode);
+    button.style.cssText="display:block;margin:4px 0 9px;padding:4px 9px;border:1px solid #58ca9b;border-radius:5px;background:#203e36;color:#c5ffe5;font:13px system-ui;cursor:pointer";
+    button.textContent="Повернутися до серії "+old.episode+" · "+Math.floor(old.time/60)+":"+String(old.time%60).padStart(2,"0");
+    const offer=jumpOffer={button,timer:setTimeout(dismissJump,90000)};
+    const matches=()=>{
+      const selected=currentSelection();
+      return jumpOffer===offer && !restoring && selected.episode===to &&
+        old.voice===selected.voice && old.player===selected.player && jumpScope(activePlayer())===scope;
+    };
+    button.addEventListener("click",event=>{
+      if (!event.isTrusted || !matches()) return;
+      dismissJump();
+      bookmark=old;
+      restoring=true;
+      restore("selected");
+    });
+    waitFor(()=>matches() && document.querySelector(episodeSelector+".pQCG")).then(selected=>{
+      if(!selected || !matches())return;
+      selected.parentElement.before(button);
+    });
+  }
+  window.addEventListener("pagehide",dismissJump);
+
   function onSelection(event) {
     if (!event.isTrusted) return;
     const target = event.target;
@@ -359,6 +411,7 @@
     const index = [...document.querySelectorAll(selectors)].findIndex(input =>
       keyboard ? input === target : option?.id?.startsWith(input.id.replace(/-input$/, "-option-")));
     if (!episode && index !== 0 && index !== 1) return;
+    if (!keyboard) rememberJump(episode);
     choice = episode ? null : {
       field: index === 0 ? "voice" : "player", previous: currentSelection(), expected: selectionLabel(option), at: Date.now(),
     };
